@@ -30,14 +30,19 @@ class OutboxTest extends TestCase
         $this->outbox = new Outbox($resource);
     }
 
-    public function testAddInsertsOncePerCustomerAndStore(): void
+    public function testAddInsertsOncePerCustomerAndStoreWithTheOrderIds(): void
     {
         $this->connection->expects($this->exactly(2))->method('insertArray')
-            ->with('bradsearch_shopper_deletion_outbox', $this->anything(), [[42, 5, 'pending', 0, '2026-01-01 10:00:00', '2026-01-01 10:00:00', '2026-01-01 10:00:00']], AdapterInterface::INSERT_IGNORE)
+            ->with(
+                'bradsearch_shopper_deletion_outbox',
+                ['customer_id', 'store_id', 'order_ids', 'status', 'attempts', 'next_attempt_at', 'created_at', 'updated_at'],
+                [[42, 5, '[1001,1002]', 'pending', 0, '2026-01-01 10:00:00', '2026-01-01 10:00:00', '2026-01-01 10:00:00']],
+                AdapterInterface::INSERT_IGNORE
+            )
             ->willReturnOnConsecutiveCalls(1, 0);
 
-        $this->assertTrue($this->outbox->add(42, 5, '2026-01-01 10:00:00'));
-        $this->assertFalse($this->outbox->add(42, 5, '2026-01-01 10:00:00'));
+        $this->assertTrue($this->outbox->add(42, 5, '2026-01-01 10:00:00', [1001, 1002]));
+        $this->assertFalse($this->outbox->add(42, 5, '2026-01-01 10:00:00', [1001, 1002]));
     }
 
     public function testClaimLeasesOnlyARowThatIsStillDue(): void
@@ -45,7 +50,7 @@ class OutboxTest extends TestCase
         $select = $this->createMock(Select::class);
         $select->method($this->anything())->willReturnSelf();
         $this->connection->method('select')->willReturn($select);
-        $this->connection->method('fetchRow')->willReturn(['entity_id' => '7', 'customer_id' => '42', 'store_id' => '5', 'attempts' => '2']);
+        $this->connection->method('fetchRow')->willReturn(['entity_id' => '7', 'customer_id' => '42', 'store_id' => '5', 'order_ids' => '[1001,1002]', 'attempts' => '2']);
         $this->connection->expects($this->once())->method('update')
             ->with('bradsearch_shopper_deletion_outbox', ['next_attempt_at' => '2026-01-01 10:02:00'], [
                 'entity_id = ?' => 7,
@@ -55,9 +60,20 @@ class OutboxTest extends TestCase
             ->willReturn(1);
 
         $this->assertSame(
-            ['entity_id' => 7, 'customer_id' => 42, 'store_id' => 5, 'attempts' => 2, 'lease' => '2026-01-01 10:02:00'],
+            ['entity_id' => 7, 'customer_id' => 42, 'store_id' => 5, 'order_ids' => [1001, 1002], 'attempts' => 2, 'lease' => '2026-01-01 10:02:00'],
             $this->outbox->claimNext('2026-01-01 10:00:00', '2026-01-01 10:02:00')
         );
+    }
+
+    public function testARowWithoutOrderIdsClaimsAnEmptyList(): void
+    {
+        $select = $this->createMock(Select::class);
+        $select->method($this->anything())->willReturnSelf();
+        $this->connection->method('select')->willReturn($select);
+        $this->connection->method('fetchRow')->willReturn(['entity_id' => '7', 'customer_id' => '42', 'store_id' => '5', 'order_ids' => null, 'attempts' => '0']);
+        $this->connection->method('update')->willReturn(1);
+
+        $this->assertSame([], $this->outbox->claimNext('2026-01-01 10:00:00', '2026-01-01 10:02:00')['order_ids']);
     }
 
     public function testALostClaimReturnsNothing(): void

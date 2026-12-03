@@ -10,7 +10,7 @@
         <observer name="bradsearch_analytics_order_created"
                   instance="BradSearch\Analytics\Observer\OrderCreatedEvent" />
     </event>
-    <event name="customer_delete_after">
+    <event name="customer_delete_before">
         <observer name="bradsearch_analytics_customer_deleted"
                   instance="BradSearch\Analytics\Observer\CustomerDeleted" />
     </event>

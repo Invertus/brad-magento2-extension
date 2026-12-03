@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace BradSearch\Analytics\Test\Unit\Observer;
 
+use BradSearch\Analytics\Model\ShopperDeletions\CustomerOrders;
 use BradSearch\Analytics\Model\ShopperDeletions\Endpoint;
 use BradSearch\Analytics\Model\ShopperDeletions\Outbox;
 use BradSearch\Analytics\Observer\CustomerDeleted;
@@ -27,6 +28,9 @@ class CustomerDeletedTest extends TestCase
     /** @var Endpoint&MockObject */
     private $endpoint;
 
+    /** @var CustomerOrders&MockObject */
+    private $customerOrders;
+
     /** @var LoggerInterface&MockObject */
     private $logger;
 
@@ -34,7 +38,13 @@ class CustomerDeletedTest extends TestCase
     {
         $this->outbox = $this->createMock(Outbox::class);
         $this->endpoint = $this->createMock(Endpoint::class);
+        $this->customerOrders = $this->createMock(CustomerOrders::class);
         $this->logger = $this->createMock(LoggerInterface::class);
+    }
+
+    private function observer(): CustomerDeleted
+    {
+        return new CustomerDeleted($this->endpoint, $this->outbox, $this->customerOrders, $this->logger);
     }
 
     /**
@@ -53,27 +63,46 @@ class CustomerDeletedTest extends TestCase
 
         $observer = new Observer(['event' => new DataObject(['customer' => $customer])]);
 
-        (new CustomerDeleted($this->endpoint, $this->outbox, $this->logger))->execute($observer);
+        $this->observer()->execute($observer);
     }
 
     public function testQueuesOneRowPerDistinctUrlAndToken(): void
     {
         $queued = [];
-        $this->outbox->method('add')->willReturnCallback(function (int $customerId, int $storeId, string $now) use (&$queued) {
+        $this->customerOrders->expects($this->once())->method('idsOf')->with(42)->willReturn([1001, 1002]);
+        $this->outbox->method('add')->willReturnCallback(function (int $customerId, int $storeId, string $now, array $orderIds) use (&$queued) {
             $this->assertMatchesRegularExpression('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $now);
-            $queued[] = [$customerId, $storeId];
+            $queued[] = [$customerId, $storeId, $orderIds];
 
             return true;
         });
 
         $this->observe([1 => self::SHOP_A, 2 => self::SHOP_A, 3 => null, 4 => self::SHOP_B]);
 
-        $this->assertSame([[42, 1], [42, 4]], $queued);
+        $this->assertSame([[42, 1, [1001, 1002]], [42, 4, [1001, 1002]]], $queued);
+    }
+
+    public function testACustomerWithoutOrdersIsQueuedWithNoOrderIds(): void
+    {
+        $this->customerOrders->method('idsOf')->willReturn([]);
+        $this->outbox->expects($this->once())->method('add')->with(42, 1, $this->anything(), []);
+
+        $this->observe([1 => self::SHOP_A]);
+    }
+
+    public function testAnOrderReadErrorNeverBreaksTheDelete(): void
+    {
+        $this->customerOrders->method('idsOf')->willThrowException(new \RuntimeException('sales_order locked'));
+        $this->outbox->expects($this->never())->method('add');
+        $this->logger->expects($this->once())->method('error');
+
+        $this->observe([1 => self::SHOP_A]);
     }
 
     public function testNothingIsQueuedWithoutABradSearchStoreOrACustomerId(): void
     {
         $this->outbox->expects($this->never())->method('add');
+        $this->customerOrders->expects($this->never())->method('idsOf');
 
         $this->observe([1 => null, 2 => null]);
         $this->observe([1 => self::SHOP_A], null);
@@ -103,6 +132,6 @@ class CustomerDeletedTest extends TestCase
         $this->outbox->expects($this->never())->method('add');
         $this->logger->expects($this->never())->method('error');
 
-        (new CustomerDeleted($this->endpoint, $this->outbox, $this->logger))->execute(new Observer(['event' => new DataObject()]));
+        $this->observer()->execute(new Observer(['event' => new DataObject()]));
     }
 }

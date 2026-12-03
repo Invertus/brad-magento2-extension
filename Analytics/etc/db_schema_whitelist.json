@@ -26,6 +26,7 @@
             "entity_id": true,
             "customer_id": true,
             "store_id": true,
+            "order_ids": true,
             "status": true,
             "attempts": true,
             "next_attempt_at": true,

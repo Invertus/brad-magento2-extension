@@ -37,13 +37,15 @@ class Outbox
 
     /**
      * Queues a customer once per store; answers false when it was queued before.
+     *
+     * @param int[] $orderIds
      */
-    public function add(int $customerId, int $storeId, string $now): bool
+    public function add(int $customerId, int $storeId, string $now, array $orderIds = []): bool
     {
         return $this->connection()->insertArray(
             $this->table(),
-            ['customer_id', 'store_id', 'status', 'attempts', 'next_attempt_at', 'created_at', 'updated_at'],
-            [[$customerId, $storeId, self::STATUS_PENDING, 0, $now, $now, $now]],
+            ['customer_id', 'store_id', 'order_ids', 'status', 'attempts', 'next_attempt_at', 'created_at', 'updated_at'],
+            [[$customerId, $storeId, (string) json_encode(array_values($orderIds)), self::STATUS_PENDING, 0, $now, $now, $now]],
             AdapterInterface::INSERT_IGNORE
         ) === 1;
     }
@@ -51,14 +53,14 @@ class Outbox
     /**
      * Leases the oldest due row until $leaseUntil, so a parallel run skips it.
      *
-     * @return array{entity_id: int, customer_id: int, store_id: int, attempts: int, lease: string}|null
+     * @return array{entity_id: int, customer_id: int, store_id: int, order_ids: int[], attempts: int, lease: string}|null
      */
     public function claimNext(string $now, string $leaseUntil): ?array
     {
         $connection = $this->connection();
         $row = $connection->fetchRow(
             $connection->select()
-                ->from($this->table(), ['entity_id', 'customer_id', 'store_id', 'attempts'])
+                ->from($this->table(), ['entity_id', 'customer_id', 'store_id', 'order_ids', 'attempts'])
                 ->where('status = ?', self::STATUS_PENDING)
                 ->where('next_attempt_at <= ?', $now)
                 ->order(['next_attempt_at ASC', 'entity_id ASC'])
@@ -87,6 +89,7 @@ class Outbox
             'entity_id' => (int) $row['entity_id'],
             'customer_id' => (int) $row['customer_id'],
             'store_id' => (int) $row['store_id'],
+            'order_ids' => $this->orderIds($row['order_ids'] ?? null),
             'attempts' => (int) $row['attempts'],
             'lease' => $leaseUntil,
         ];
@@ -142,6 +145,17 @@ class Outbox
             'status = ?' => self::STATUS_PENDING,
             'next_attempt_at = ?' => $lease,
         ]);
+    }
+
+    /**
+     * @param mixed $json
+     * @return int[]
+     */
+    private function orderIds($json): array
+    {
+        $ids = is_string($json) ? json_decode($json, true) : null;
+
+        return is_array($ids) ? array_values(array_map('intval', $ids)) : [];
     }
 
     private function connection(): AdapterInterface

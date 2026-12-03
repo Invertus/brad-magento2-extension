@@ -6,13 +6,14 @@ declare(strict_types=1);
 
 namespace BradSearch\Analytics\Observer;
 
+use BradSearch\Analytics\Model\ShopperDeletions\CustomerOrders;
 use BradSearch\Analytics\Model\ShopperDeletions\Endpoint;
 use BradSearch\Analytics\Model\ShopperDeletions\Outbox;
 use Magento\Framework\Event\Observer;
 use Magento\Framework\Event\ObserverInterface;
 use Psr\Log\LoggerInterface;
 
-// Queues the deletion for BradSearch; the cron job sends it, so the delete never waits for a call.
+// Runs before the delete in its transaction: the orders still name the customer, and a rollback drops the row.
 class CustomerDeleted implements ObserverInterface
 {
     /**
@@ -26,6 +27,11 @@ class CustomerDeleted implements ObserverInterface
     private Outbox $outbox;
 
     /**
+     * @var CustomerOrders
+     */
+    private CustomerOrders $customerOrders;
+
+    /**
      * @var LoggerInterface
      */
     private LoggerInterface $logger;
@@ -33,12 +39,14 @@ class CustomerDeleted implements ObserverInterface
     /**
      * @param Endpoint $endpoint
      * @param Outbox $outbox
+     * @param CustomerOrders $customerOrders
      * @param LoggerInterface $logger
      */
-    public function __construct(Endpoint $endpoint, Outbox $outbox, LoggerInterface $logger)
+    public function __construct(Endpoint $endpoint, Outbox $outbox, CustomerOrders $customerOrders, LoggerInterface $logger)
     {
         $this->endpoint = $endpoint;
         $this->outbox = $outbox;
+        $this->customerOrders = $customerOrders;
         $this->logger = $logger;
     }
 
@@ -58,11 +66,17 @@ class CustomerDeleted implements ObserverInterface
                 return;
             }
 
-            $now = gmdate('Y-m-d H:i:s');
+            $stores = $this->storesToNotify($customer->getSharedStoreIds());
 
-            // The customer's website stores, or every store when accounts are shared globally.
-            foreach ($this->storesToNotify($customer->getSharedStoreIds()) as $storeId) {
-                $this->outbox->add($customerId, $storeId, $now);
+            if ($stores === []) {
+                return;
+            }
+
+            $now = gmdate('Y-m-d H:i:s');
+            $orderIds = $this->customerOrders->idsOf($customerId);
+
+            foreach ($stores as $storeId) {
+                $this->outbox->add($customerId, $storeId, $now, $orderIds);
             }
         } catch (\Throwable $e) {
             $this->logger->error('BradSearch: Failed to queue customer deletion', [
@@ -73,7 +87,7 @@ class CustomerDeleted implements ObserverInterface
     }
 
     /**
-     * One store per distinct BradSearch URL and token.
+     * One store per distinct BradSearch URL and token; the customer's website stores, or all when accounts are global.
      *
      * @param array<int|string> $storeIds
      * @return int[]

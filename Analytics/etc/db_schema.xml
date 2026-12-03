@@ -36,6 +36,7 @@
         <column xsi:type="int" name="entity_id" unsigned="true" nullable="false" identity="true" comment="ID"/>
         <column xsi:type="int" name="customer_id" unsigned="true" nullable="false" comment="Customer ID"/>
         <column xsi:type="smallint" name="store_id" unsigned="true" nullable="false" comment="Store ID"/>
+        <column xsi:type="mediumtext" name="order_ids" nullable="true" comment="The customer's order entity ids, JSON"/>
         <column xsi:type="varchar" name="status" length="16" nullable="false" default="pending" comment="pending, sent or failed"/>
         <column xsi:type="smallint" name="attempts" unsigned="true" nullable="false" default="0" comment="Attempts"/>
         <column xsi:type="datetime" name="next_attempt_at" nullable="false" comment="Next attempt or lease end, UTC"/>

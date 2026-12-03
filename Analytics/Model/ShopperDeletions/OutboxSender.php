@@ -14,6 +14,8 @@ use Psr\Log\LoggerInterface;
 class OutboxSender
 {
     public const BATCH_SIZE = 20;
+    // BradSearch takes at most this many order ids per request.
+    public const ORDER_IDS_PER_REQUEST = 100;
 
     private const LOCK_NAME = 'bradsearch_shopper_deletion_outbox';
     private const TIMEOUT_SECONDS = 10;
@@ -135,12 +137,12 @@ class OutboxSender
     }
 
     /**
-     * @param array{entity_id: int, customer_id: int, store_id: int, attempts: int, lease: string} $row
+     * @param array{entity_id: int, customer_id: int, store_id: int, order_ids: int[], attempts: int, lease: string} $row
      */
     private function sendRow(array $row): string
     {
         $attempts = $row['attempts'] + 1;
-        [$status, $error] = $this->post($row['store_id'], $row['customer_id']);
+        [$status, $error] = $this->postAll($row['store_id'], $row['customer_id'], $row['order_ids']);
         $now = $this->clock();
 
         if ($this->retryPolicy->isSent($status)) {
@@ -172,9 +174,31 @@ class OutboxSender
     }
 
     /**
+     * One request per chunk of order ids; a retry resends them all, a deletion can be repeated.
+     *
+     * @param int[] $orderIds
+     * @return array{0: int, 1: string}
+     */
+    private function postAll(int $storeId, int $customerId, array $orderIds): array
+    {
+        $result = [0, ''];
+
+        foreach (array_chunk($orderIds, self::ORDER_IDS_PER_REQUEST) ?: [[]] as $chunk) {
+            $result = $this->post($storeId, $customerId, $chunk);
+
+            if (!$this->retryPolicy->isSent($result[0])) {
+                break;
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * @param int[] $orderIds
      * @return array{0: int, 1: string} the HTTP status (0 on a timeout or network error) and an error text
      */
-    private function post(int $storeId, int $customerId): array
+    private function post(int $storeId, int $customerId, array $orderIds): array
     {
         try {
             $target = $this->endpoint->forStore($storeId);
@@ -195,7 +219,8 @@ class OutboxSender
         $curl->setOption(CURLOPT_CONNECTTIMEOUT, self::CONNECT_TIMEOUT_SECONDS);
 
         try {
-            $curl->post($target['url'], (string) json_encode(['customer_id' => (string) $customerId]));
+            $body = ['customer_id' => (string) $customerId] + ($orderIds === [] ? [] : ['order_ids' => $orderIds]);
+            $curl->post($target['url'], (string) json_encode($body));
         } catch (\Throwable $e) {
             return [0, get_class($e) . ': ' . $e->getMessage()];
         }

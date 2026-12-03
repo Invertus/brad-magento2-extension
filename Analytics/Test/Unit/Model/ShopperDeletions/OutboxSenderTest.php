@@ -64,9 +64,26 @@ class OutboxSenderTest extends TestCase
     /**
      * @param int $attempts attempts made before this run
      */
-    private function row(int $id, int $attempts = 0): array
+    /**
+     * @param int[] $orderIds
+     */
+    private function row(int $id, int $attempts = 0, array $orderIds = []): array
     {
-        return ['entity_id' => $id, 'customer_id' => 100 + $id, 'store_id' => 5, 'attempts' => $attempts, 'lease' => 'lease-' . $id];
+        return ['entity_id' => $id, 'customer_id' => 100 + $id, 'store_id' => 5, 'order_ids' => $orderIds, 'attempts' => $attempts, 'lease' => 'lease-' . $id];
+    }
+
+    /**
+     * @return \ArrayObject<int, array<string, mixed>> the decoded body of each post
+     */
+    private function recordPosts(): \ArrayObject
+    {
+        $bodies = new \ArrayObject();
+        $this->curl->method('post')->willReturnCallback(function (string $url, string $body) use ($bodies) {
+            $this->assertSame(self::URL, $url);
+            $bodies[] = json_decode($body, true);
+        });
+
+        return $bodies;
     }
 
     private function utc(int $offset): string
@@ -96,6 +113,46 @@ class OutboxSenderTest extends TestCase
         );
         $this->assertSame(10, $options[CURLOPT_TIMEOUT]);
         $this->assertSame(5, $options[CURLOPT_CONNECTTIMEOUT]);
+    }
+
+    public function testOrderIdsGoInRequestsOfAHundredEachWithTheCustomerId(): void
+    {
+        $orderIds = range(1, 250);
+        $this->outbox->method('claimNext')->willReturnOnConsecutiveCalls($this->row(1, 0, $orderIds), null);
+        $this->curl->method('getStatus')->willReturn(202);
+        $bodies = $this->recordPosts();
+        $this->outbox->expects($this->once())->method('markSent')->with(1, 'lease-1', 1, $this->utc(0));
+
+        $this->sender()->sendDue(20);
+
+        $this->assertSame([
+            ['customer_id' => '101', 'order_ids' => range(1, 100)],
+            ['customer_id' => '101', 'order_ids' => range(101, 200)],
+            ['customer_id' => '101', 'order_ids' => range(201, 250)],
+        ], $bodies->getArrayCopy());
+    }
+
+    public function testAFailedChunkStopsTheRowAndTheRetrySendsEveryChunkAgain(): void
+    {
+        $this->outbox->method('claimNext')->willReturnOnConsecutiveCalls($this->row(1, 0, range(1, 150)), null);
+        $this->curl->method('getStatus')->willReturnOnConsecutiveCalls(202, 503);
+        $bodies = $this->recordPosts();
+        $this->outbox->expects($this->never())->method('markSent');
+        $this->outbox->expects($this->once())->method('retryLater')->with(1, 'lease-1', 1, $this->utc(60), 'HTTP 503', $this->utc(0));
+
+        $this->assertSame(['sent' => 0, 'retry' => 1, 'failed' => 0, 'throttled' => 0], $this->sender()->sendDue(20));
+        $this->assertCount(2, $bodies);
+    }
+
+    public function testAThrottledChunkKeepsTheAttemptAndStopsTheRun(): void
+    {
+        $this->outbox->method('claimNext')->willReturnOnConsecutiveCalls($this->row(1, 0, range(1, 150)), $this->row(2));
+        $this->curl->method('getStatus')->willReturnOnConsecutiveCalls(202, 429);
+        $bodies = $this->recordPosts();
+        $this->outbox->expects($this->once())->method('retryLater')->with(1, 'lease-1', 0, $this->utc(60), 'HTTP 429', $this->utc(0));
+
+        $this->assertSame(['sent' => 0, 'retry' => 0, 'failed' => 0, 'throttled' => 1], $this->sender()->sendDue(20));
+        $this->assertCount(2, $bodies);
     }
 
     public function testANon2xxIsTriedAgainAfterAMinuteAndTheRunGoesOn(): void
