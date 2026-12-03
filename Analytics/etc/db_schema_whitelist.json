@@ -20,5 +20,26 @@
             "PRIMARY": true,
             "BRADSEARCH_ORDER_OUTBOX_ORDER_ID": true
         }
+    },
+    "bradsearch_shopper_deletion_outbox": {
+        "column": {
+            "entity_id": true,
+            "customer_id": true,
+            "store_id": true,
+            "status": true,
+            "attempts": true,
+            "next_attempt_at": true,
+            "last_error": true,
+            "created_at": true,
+            "updated_at": true
+        },
+        "index": {
+            "BRADSEARCH_SHOPPER_DELETION_OUTBOX_STATUS_NEXT_ATTEMPT_AT": true,
+            "BRADSEARCH_SHOPPER_DELETION_OUTBOX_STATUS_UPDATED_AT": true
+        },
+        "constraint": {
+            "PRIMARY": true,
+            "BRADSEARCH_SHOPPER_DELETION_OUTBOX_CUSTOMER_ID_STORE_ID": true
+        }
     }
 }

@@ -11,7 +11,7 @@ BradSearch Magento 2 Extension (`bradsearch/magento-extension`) - four independe
 - **SearchGraphQl** - Core module. Intercepts Magento's `products` GraphQL resolver via plugin to route keyword searches through BradSearch API instead of ElasticSuite. Includes real-time product sync via cron that reads ElasticSuite's `catalogsearch_fulltext_cl` changelog table and notifies BradSearch via webhook.
 - **ProductFeatures** - Extends GraphQL product type with additional attributes: `is_in_stock`, `allows_backorders`, `full_url`, `image_optimized`, and dynamic product features.
 - **Autocomplete** - Configuration-only module exposing BradSearch autocomplete widget settings (script URL, public key, config JSON) via GraphQL StoreConfig.
-- **Analytics** - Observes `checkout_submit_all_after` and queues the order-paid event in `bradsearch_order_outbox`; the `bradsearch_send_order_events` cron sends it every minute and retries failures.
+- **Analytics** - Observes `checkout_submit_all_after` and queues the order-paid event in `bradsearch_order_outbox`; the `bradsearch_send_order_events` cron sends it every minute and retries failures. Also observes `customer_delete_after` and queues the deleted customer in `bradsearch_shopper_deletion_outbox` once per distinct sync webhook URL and token; the `bradsearch_send_shopper_deletions` cron posts it to the webhook URL with `products-changed` replaced by `shopper-deletions`, whether product sync is on or off.
 
 ## Commands
 
@@ -61,7 +61,7 @@ Deployment: `./deploy-bradsearch.sh` (use `--dry-run` first, `--compile` for DI 
 - Modules have no inter-dependencies; each can be deployed independently
 - PHP compatibility: see `require.php` in composer.json (PHP 8.5 needs Magento 2.4.9)
 - Test files and `Test/` directories are excluded from deployment automatically
-- The `bradsearch_sync_state`, `bradsearch_product_state`, `bradsearch_held_product`, `bradsearch_resend_product` and `bradsearch_stock_status` tables (SearchGraphQl) and the `bradsearch_order_outbox` table (Analytics) are created via `db_schema.xml`
+- The `bradsearch_sync_state`, `bradsearch_product_state`, `bradsearch_held_product`, `bradsearch_resend_product` and `bradsearch_stock_status` tables (SearchGraphQl) and the `bradsearch_order_outbox` and `bradsearch_shopper_deletion_outbox` tables (Analytics) are created via `db_schema.xml`
 - A new attribute that the sync always reads (`BradProducts::COLLECTION_ATTRIBUTES`, `ProductDataLoader::WHITELIST_ATTRIBUTES`) must also go into `ChangeFilter`'s `attributeCodes` in `SearchGraphQl/etc/di.xml`; `ChangeFilterConfigTest` fails otherwise
 - After installing the release that adds `bradsearch_product_state`, the first wave sends every changelog product once, because no hashes are stored yet
 - The stored hash is the product at the push; BradSearch reads it later. `bradProducts` reads the store's sync cursor before any data, and after the whole GraphQL request (`FlushFetchRecords` plugin) marks in `bradsearch_resend_product` every fetched product with a changelog row after that cursor, and every fetched product held for Magento's index and not sent at the hold limit (the cursor moved past its changes, but no hash describes them). Named ids count even when not returned, a catalog page counts every id from the previous page's last product to its own last one. The next run sends marked products whatever their hash, so a change undone after BradSearch read it is not lost
