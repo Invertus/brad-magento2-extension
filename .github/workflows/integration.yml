@@ -1,7 +1,6 @@
 name: Integration Tests
 
-# Runs on every PR for now so the run time is measured on CI; whether it stays a PR check or moves to a
-# nightly schedule is decided from that number (BRD-1643 AC-4).
+# A PR check by decision (BRD-1643 AC-4): it takes about 2 minutes on CI. Can also be started by hand.
 on:
   pull_request:
     branches:
