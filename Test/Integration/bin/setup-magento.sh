@@ -18,7 +18,9 @@ if [ ! -f vendor/autoload.php ] || ! cmp -s composer.lock "$PROJECT/composer.loc
     composer install --no-interaction --no-progress --prefer-dist
 fi
 
-if ! mysql -hdb -umagento -pmagento magento -e 'SELECT 1 FROM core_config_data LIMIT 1' >/dev/null 2>&1; then
+# The last install step writes this marker, so an install that stopped half-way runs again in full.
+DONE_MARKER=bradsearch_integration/setup/done
+if [ -z "$(mysql -hdb -umagento -pmagento magento -N -e "SELECT 1 FROM core_config_data WHERE path = '$DONE_MARKER'" 2>/dev/null)" ]; then
     step "setup:install"
     rm -f app/etc/env.php
     bin/magento setup:install --no-interaction \
@@ -51,6 +53,8 @@ if ! mysql -hdb -umagento -pmagento magento -e 'SELECT 1 FROM core_config_data L
     # The sync reads the changelogs, which exist only for indexers on schedule (as in production).
     bin/magento indexer:set-mode schedule
     bin/magento indexer:reindex
+
+    mysql -hdb -umagento -pmagento magento -e "INSERT INTO core_config_data (scope, scope_id, path, value) VALUES ('default', 0, '$DONE_MARKER', '1')"
 else
     # Already installed (a local re-run): apply the checkout's current schema, DI, cron and GraphQL files.
     step "setup:upgrade"
