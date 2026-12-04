@@ -19,8 +19,9 @@ namespace BradSearch\Test\Integration;
  * one empty (its MB-103 is a product with no category, attributes or descriptions). Extra keys are
  * allowed: brad-app ignores new fields, but a removed, renamed or retyped one breaks it.
  *
- * The health check brad-app sends is Magento core's storeConfig query, not extension code, so
- * fixtures/contract/health.json is only kept in step with the SDK.
+ * The health check brad-app sends (Magento core's storeConfig query) is held to
+ * fixtures/contract/health.json the same way, so a Magento pin bump or an extension change that breaks
+ * that answer fails here too.
  */
 class BradProductsContractTest extends IntegrationTestCase
 {
@@ -87,6 +88,16 @@ query GetProducts($filter: BradProductFilterInput, $pageSize: Int, $currentPage:
 }
 GRAPHQL;
 
+    /** brad-app's health query, copied from MagentoApi::getHealthCheck(). */
+    private const BRAD_APP_HEALTH_QUERY = <<<'GRAPHQL'
+{
+    storeConfig {
+        store_code
+        locale
+    }
+}
+GRAPHQL;
+
     /** @var string[] */
     private array $nullableKeys = [];
 
@@ -114,6 +125,20 @@ GRAPHQL;
         $fixture = json_decode((string)file_get_contents(dirname(__DIR__) . '/fixtures/contract/products.json'), true);
         $this->nullableKeys = $this->keysHolding($fixture, null);
         $this->emptyKeys = $this->keysHolding($fixture, []);
+        $this->assertMatchesShape($fixture, $response);
+    }
+
+    public function testTheAnswerToBradAppsHealthQueryMatchesTheContract(): void
+    {
+        // The headers brad-app sends: MagentoApi::getHeaders() with the store code and the API key.
+        $response = $this->graphQl(
+            self::BRAD_APP_HEALTH_QUERY,
+            [],
+            ['X-BradSearch-Api-Key' => self::PRIVATE_API_KEY, 'Store' => 'default']
+        );
+
+        $this->assertNoGraphQlErrors($response);
+        $fixture = json_decode((string)file_get_contents(dirname(__DIR__) . '/fixtures/contract/health.json'), true);
         $this->assertMatchesShape($fixture, $response);
     }
 
