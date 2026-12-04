@@ -42,6 +42,9 @@ docker run --rm -v "$PWD":/extension -w /extension/Test/Integration/magento \
     markoshust/magento-php:8.3-fpm-8 composer update --no-install
 ```
 
+The lock also holds the extension's own path package with its requires, so after changing the root
+`composer.json` requires, run the same command to refresh this lock too.
+
 The CI cache key is the lock file's hash, so the next run downloads the new packages. To move an
 image, change its tag and digest in `docker-compose.yml`
 (`docker buildx imagetools inspect <image:tag>` prints the digest).
