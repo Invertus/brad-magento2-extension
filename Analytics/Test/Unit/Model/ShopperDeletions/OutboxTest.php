@@ -50,7 +50,7 @@ class OutboxTest extends TestCase
         $select = $this->createMock(Select::class);
         $select->method($this->anything())->willReturnSelf();
         $this->connection->method('select')->willReturn($select);
-        $this->connection->method('fetchRow')->willReturn(['entity_id' => '7', 'customer_id' => '42', 'store_id' => '5', 'order_ids' => '[1001,1002]', 'attempts' => '2']);
+        $this->connection->method('fetchRow')->willReturn(['entity_id' => '7', 'customer_id' => '42', 'store_id' => '5', 'order_ids' => '[1001,1002]', 'attempts' => '2', 'chunks_sent' => '3']);
         $this->connection->expects($this->once())->method('update')
             ->with('bradsearch_shopper_deletion_outbox', ['next_attempt_at' => '2026-01-01 10:02:00'], [
                 'entity_id = ?' => 7,
@@ -60,7 +60,7 @@ class OutboxTest extends TestCase
             ->willReturn(1);
 
         $this->assertSame(
-            ['entity_id' => 7, 'customer_id' => 42, 'store_id' => 5, 'order_ids' => [1001, 1002], 'attempts' => 2, 'lease' => '2026-01-01 10:02:00'],
+            ['entity_id' => 7, 'customer_id' => 42, 'store_id' => 5, 'order_ids' => [1001, 1002], 'attempts' => 2, 'chunks_sent' => 3, 'lease' => '2026-01-01 10:02:00'],
             $this->outbox->claimNext('2026-01-01 10:00:00', '2026-01-01 10:02:00')
         );
     }
@@ -102,6 +102,24 @@ class OutboxTest extends TestCase
             ]);
 
         $this->outbox->markSent(7, '2026-01-01 10:02:00', 3, '2026-01-01 10:00:05');
+    }
+
+    public function testRetryLaterKeepsTheChunksAlreadyAccepted(): void
+    {
+        $this->connection->expects($this->once())->method('update')
+            ->with('bradsearch_shopper_deletion_outbox', [
+                'attempts' => 2,
+                'chunks_sent' => 60,
+                'next_attempt_at' => '2026-01-01 10:01:05',
+                'last_error' => 'HTTP 429',
+                'updated_at' => '2026-01-01 10:00:05',
+            ], [
+                'entity_id = ?' => 7,
+                'status = ?' => 'pending',
+                'next_attempt_at = ?' => '2026-01-01 10:02:00',
+            ]);
+
+        $this->outbox->retryLater(7, '2026-01-01 10:02:00', 2, 60, '2026-01-01 10:01:05', 'HTTP 429', '2026-01-01 10:00:05');
     }
 
     public function testPurgeDeletesOldSentAndFailedRowsOnly(): void

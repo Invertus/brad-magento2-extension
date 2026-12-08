@@ -137,12 +137,12 @@ class OutboxSender
     }
 
     /**
-     * @param array{entity_id: int, customer_id: int, store_id: int, order_ids: int[], attempts: int, lease: string} $row
+     * @param array{entity_id: int, customer_id: int, store_id: int, order_ids: int[], attempts: int, chunks_sent: int, lease: string} $row
      */
     private function sendRow(array $row): string
     {
         $attempts = $row['attempts'] + 1;
-        [$status, $error] = $this->postAll($row['store_id'], $row['customer_id'], $row['order_ids']);
+        [$status, $error, $chunksSent] = $this->postAll($row['store_id'], $row['customer_id'], $row['order_ids'], $row['chunks_sent']);
         $now = $this->clock();
 
         if ($this->retryPolicy->isSent($status)) {
@@ -152,7 +152,7 @@ class OutboxSender
         }
 
         if ($status === self::STATUS_TOO_MANY_REQUESTS) {
-            $this->outbox->retryLater($row['entity_id'], $row['lease'], $row['attempts'], $this->format($now + self::THROTTLE_WAIT_SECONDS), $error, $this->format($now));
+            $this->outbox->retryLater($row['entity_id'], $row['lease'], $row['attempts'], $chunksSent, $this->format($now + self::THROTTLE_WAIT_SECONDS), $error, $this->format($now));
 
             return 'throttled';
         }
@@ -161,7 +161,7 @@ class OutboxSender
         $delay = $this->retryPolicy->isRetryable($status) ? $this->retryPolicy->delayAfter($attempts) : null;
 
         if ($delay !== null) {
-            $this->outbox->retryLater($row['entity_id'], $row['lease'], $attempts, $this->format($now + $delay), $error, $this->format($now));
+            $this->outbox->retryLater($row['entity_id'], $row['lease'], $attempts, $chunksSent, $this->format($now + $delay), $error, $this->format($now));
             $this->logger->debug('BradSearch: Customer deletion not sent, will retry', $context + ['retry_in_seconds' => $delay]);
 
             return 'retry';
@@ -174,31 +174,12 @@ class OutboxSender
     }
 
     /**
-     * One request per chunk of order ids; a retry resends them all, a deletion can be repeated.
+     * One request per chunk of order ids, from the first chunk not yet accepted; a deletion can be repeated.
      *
      * @param int[] $orderIds
-     * @return array{0: int, 1: string}
+     * @return array{0: int, 1: string, 2: int} the last status, its error text and the chunks accepted so far
      */
-    private function postAll(int $storeId, int $customerId, array $orderIds): array
-    {
-        $result = [0, ''];
-
-        foreach (array_chunk($orderIds, self::ORDER_IDS_PER_REQUEST) ?: [[]] as $chunk) {
-            $result = $this->post($storeId, $customerId, $chunk);
-
-            if (!$this->retryPolicy->isSent($result[0])) {
-                break;
-            }
-        }
-
-        return $result;
-    }
-
-    /**
-     * @param int[] $orderIds
-     * @return array{0: int, 1: string} the HTTP status (0 on a timeout or network error) and an error text
-     */
-    private function post(int $storeId, int $customerId, array $orderIds): array
+    private function postAll(int $storeId, int $customerId, array $orderIds, int $chunksSent): array
     {
         try {
             $target = $this->endpoint->forStore($storeId);
@@ -208,9 +189,30 @@ class OutboxSender
         }
 
         if ($target === null) {
-            return [self::STATUS_NOT_CONFIGURED, 'Webhook URL or secure token is not usable'];
+            return [self::STATUS_NOT_CONFIGURED, 'Webhook URL or secure token is not usable', $chunksSent];
         }
 
+        $chunks = array_chunk($orderIds, self::ORDER_IDS_PER_REQUEST) ?: [[]];
+        $result = [0, ''];
+
+        for ($i = min($chunksSent, count($chunks) - 1); $i < count($chunks); $i++) {
+            $result = $this->post($target, $customerId, $chunks[$i]);
+
+            if (!$this->retryPolicy->isSent($result[0])) {
+                return [$result[0], $result[1], $i];
+            }
+        }
+
+        return [$result[0], $result[1], count($chunks)];
+    }
+
+    /**
+     * @param array{url: string, token: string} $target
+     * @param int[] $orderIds
+     * @return array{0: int, 1: string} the HTTP status (0 on a timeout or network error) and an error text
+     */
+    private function post(array $target, int $customerId, array $orderIds): array
+    {
         $curl = $this->curlFactory->create();
         $curl->addHeader('Content-Type', 'application/json');
         $curl->addHeader('Accept', 'application/json');

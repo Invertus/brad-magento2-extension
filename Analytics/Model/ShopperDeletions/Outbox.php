@@ -53,14 +53,14 @@ class Outbox
     /**
      * Leases the oldest due row until $leaseUntil, so a parallel run skips it.
      *
-     * @return array{entity_id: int, customer_id: int, store_id: int, order_ids: int[], attempts: int, lease: string}|null
+     * @return array{entity_id: int, customer_id: int, store_id: int, order_ids: int[], attempts: int, chunks_sent: int, lease: string}|null
      */
     public function claimNext(string $now, string $leaseUntil): ?array
     {
         $connection = $this->connection();
         $row = $connection->fetchRow(
             $connection->select()
-                ->from($this->table(), ['entity_id', 'customer_id', 'store_id', 'order_ids', 'attempts'])
+                ->from($this->table(), ['entity_id', 'customer_id', 'store_id', 'order_ids', 'attempts', 'chunks_sent'])
                 ->where('status = ?', self::STATUS_PENDING)
                 ->where('next_attempt_at <= ?', $now)
                 ->order(['next_attempt_at ASC', 'entity_id ASC'])
@@ -91,6 +91,7 @@ class Outbox
             'store_id' => (int) $row['store_id'],
             'order_ids' => $this->orderIds($row['order_ids'] ?? null),
             'attempts' => (int) $row['attempts'],
+            'chunks_sent' => (int) ($row['chunks_sent'] ?? 0),
             'lease' => $leaseUntil,
         ];
     }
@@ -106,10 +107,11 @@ class Outbox
         ]);
     }
 
-    public function retryLater(int $id, string $lease, int $attempts, string $nextAttemptAt, string $error, string $now): void
+    public function retryLater(int $id, string $lease, int $attempts, int $chunksSent, string $nextAttemptAt, string $error, string $now): void
     {
         $this->finish($id, $lease, [
             'attempts' => $attempts,
+            'chunks_sent' => $chunksSent,
             'next_attempt_at' => $nextAttemptAt,
             'last_error' => substr($error, 0, self::ERROR_LENGTH),
             'updated_at' => $now,

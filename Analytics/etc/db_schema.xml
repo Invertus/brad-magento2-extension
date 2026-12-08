@@ -39,6 +39,7 @@
         <column xsi:type="mediumtext" name="order_ids" nullable="true" comment="The customer's order entity ids, JSON"/>
         <column xsi:type="varchar" name="status" length="16" nullable="false" default="pending" comment="pending, sent or failed"/>
         <column xsi:type="smallint" name="attempts" unsigned="true" nullable="false" default="0" comment="Attempts"/>
+        <column xsi:type="int" name="chunks_sent" unsigned="true" nullable="false" default="0" comment="Order id chunks already accepted"/>
         <column xsi:type="datetime" name="next_attempt_at" nullable="false" comment="Next attempt or lease end, UTC"/>
         <column xsi:type="varchar" name="last_error" length="255" nullable="true" comment="Last error"/>
         <column xsi:type="datetime" name="created_at" nullable="false" comment="Queued at, UTC"/>

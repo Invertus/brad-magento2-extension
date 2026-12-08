@@ -63,6 +63,10 @@ class Endpoint
         $encryptedToken = (string) $this->config(self::CONFIG_PATH_SECURE_TOKEN, $storeId);
 
         if ($webhookUrl === '' || $encryptedToken === '') {
+            $this->logger->debug('BradSearch: Webhook URL or secure token is not set, customer deletion is not sent', [
+                'store_id' => $storeId,
+            ]);
+
             return null;
         }
 

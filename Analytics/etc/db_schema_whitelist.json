@@ -29,6 +29,7 @@
             "order_ids": true,
             "status": true,
             "attempts": true,
+            "chunks_sent": true,
             "next_attempt_at": true,
             "last_error": true,
             "created_at": true,

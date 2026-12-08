@@ -67,9 +67,10 @@ class EndpointTest extends TestCase
         );
     }
 
-    public function testAStoreWithoutUrlOrTokenHasNoEndpoint(): void
+    public function testAStoreWithoutUrlOrTokenHasNoEndpointAndLogsTheStoreAtDebug(): void
     {
         $this->logger->expects($this->never())->method('warning');
+        $this->logger->expects($this->exactly(2))->method('debug')->with($this->stringContains('not set'), ['store_id' => 5]);
 
         $this->assertNull($this->endpoint(null, 'encrypted:token-a')->forStore(5));
         $this->assertNull($this->endpoint('https://app.example.com/api/plugin/magento/products-changed', null)->forStore(5));

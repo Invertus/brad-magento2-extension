@@ -63,13 +63,11 @@ class OutboxSenderTest extends TestCase
 
     /**
      * @param int $attempts attempts made before this run
-     */
-    /**
      * @param int[] $orderIds
      */
-    private function row(int $id, int $attempts = 0, array $orderIds = []): array
+    private function row(int $id, int $attempts = 0, array $orderIds = [], int $chunksSent = 0): array
     {
-        return ['entity_id' => $id, 'customer_id' => 100 + $id, 'store_id' => 5, 'order_ids' => $orderIds, 'attempts' => $attempts, 'lease' => 'lease-' . $id];
+        return ['entity_id' => $id, 'customer_id' => 100 + $id, 'store_id' => 5, 'order_ids' => $orderIds, 'attempts' => $attempts, 'chunks_sent' => $chunksSent, 'lease' => 'lease-' . $id];
     }
 
     /**
@@ -118,6 +116,7 @@ class OutboxSenderTest extends TestCase
     public function testOrderIdsGoInRequestsOfAHundredEachWithTheCustomerId(): void
     {
         $orderIds = range(1, 250);
+        $this->endpoint->expects($this->once())->method('forStore')->with(5)->willReturn(['url' => self::URL, 'token' => 'token-a']);
         $this->outbox->method('claimNext')->willReturnOnConsecutiveCalls($this->row(1, 0, $orderIds), null);
         $this->curl->method('getStatus')->willReturn(202);
         $bodies = $this->recordPosts();
@@ -132,13 +131,13 @@ class OutboxSenderTest extends TestCase
         ], $bodies->getArrayCopy());
     }
 
-    public function testAFailedChunkStopsTheRowAndTheRetrySendsEveryChunkAgain(): void
+    public function testAFailedChunkStopsTheRowAndKeepsTheChunksAlreadyAccepted(): void
     {
         $this->outbox->method('claimNext')->willReturnOnConsecutiveCalls($this->row(1, 0, range(1, 150)), null);
         $this->curl->method('getStatus')->willReturnOnConsecutiveCalls(202, 503);
         $bodies = $this->recordPosts();
         $this->outbox->expects($this->never())->method('markSent');
-        $this->outbox->expects($this->once())->method('retryLater')->with(1, 'lease-1', 1, $this->utc(60), 'HTTP 503', $this->utc(0));
+        $this->outbox->expects($this->once())->method('retryLater')->with(1, 'lease-1', 1, 1, $this->utc(60), 'HTTP 503', $this->utc(0));
 
         $this->assertSame(['sent' => 0, 'retry' => 1, 'failed' => 0, 'throttled' => 0], $this->sender()->sendDue(20));
         $this->assertCount(2, $bodies);
@@ -149,17 +148,61 @@ class OutboxSenderTest extends TestCase
         $this->outbox->method('claimNext')->willReturnOnConsecutiveCalls($this->row(1, 0, range(1, 150)), $this->row(2));
         $this->curl->method('getStatus')->willReturnOnConsecutiveCalls(202, 429);
         $bodies = $this->recordPosts();
-        $this->outbox->expects($this->once())->method('retryLater')->with(1, 'lease-1', 0, $this->utc(60), 'HTTP 429', $this->utc(0));
+        $this->outbox->expects($this->once())->method('retryLater')->with(1, 'lease-1', 0, 1, $this->utc(60), 'HTTP 429', $this->utc(0));
 
         $this->assertSame(['sent' => 0, 'retry' => 0, 'failed' => 0, 'throttled' => 1], $this->sender()->sendDue(20));
         $this->assertCount(2, $bodies);
+    }
+
+    public function testAThrottledRowResumesAtTheFirstChunkNotAccepted(): void
+    {
+        $orderIds = range(1, 350);
+        $saved = null;
+        $this->outbox->method('retryLater')->willReturnCallback(function (int $id, string $lease, int $attempts, int $chunksSent) use (&$saved) {
+            $saved = [$attempts, $chunksSent];
+        });
+        $claims = 0;
+        $this->outbox->method('claimNext')->willReturnCallback(function () use (&$claims, &$saved, $orderIds) {
+            $claims++;
+            if ($claims === 1) {
+                return $this->row(1, 0, $orderIds);
+            }
+
+            return $claims === 2 ? $this->row(1, $saved[0], $orderIds, $saved[1]) : null;
+        });
+        $this->curl->method('getStatus')->willReturnOnConsecutiveCalls(202, 202, 429, 202, 202);
+        $bodies = $this->recordPosts();
+        $this->outbox->expects($this->once())->method('markSent')->with(1, 'lease-1', 1, $this->utc(0));
+
+        $sender = $this->sender();
+        $this->assertSame(['sent' => 0, 'retry' => 0, 'failed' => 0, 'throttled' => 1], $sender->sendDue(20));
+        $this->assertSame([0, 2], $saved);
+        $this->assertSame(['sent' => 1, 'retry' => 0, 'failed' => 0, 'throttled' => 0], $sender->sendDue(20));
+
+        $this->assertSame([1, 101, 201, 201, 301], array_map(function (array $body) {
+            return $body['order_ids'][0];
+        }, $bodies->getArrayCopy()));
+    }
+
+    public function testRetriesAfterPartialProgressStillEndAtTheLastAttempt(): void
+    {
+        $this->outbox->method('claimNext')->willReturnOnConsecutiveCalls($this->row(1, 6, range(1, 250), 1), null);
+        $this->curl->method('getStatus')->willReturnOnConsecutiveCalls(202, 503);
+        $bodies = $this->recordPosts();
+        $this->outbox->expects($this->once())->method('markFailed')->with(1, 'lease-1', 7, 'HTTP 503', $this->utc(0));
+        $this->outbox->expects($this->never())->method('retryLater');
+
+        $this->assertSame(['sent' => 0, 'retry' => 0, 'failed' => 1, 'throttled' => 0], $this->sender()->sendDue(20));
+        $this->assertSame([101, 201], array_map(function (array $body) {
+            return $body['order_ids'][0];
+        }, $bodies->getArrayCopy()));
     }
 
     public function testANon2xxIsTriedAgainAfterAMinuteAndTheRunGoesOn(): void
     {
         $this->outbox->method('claimNext')->willReturnOnConsecutiveCalls($this->row(1), $this->row(2), null);
         $this->curl->method('getStatus')->willReturnOnConsecutiveCalls(503, 200);
-        $this->outbox->expects($this->once())->method('retryLater')->with(1, 'lease-1', 1, $this->utc(60), 'HTTP 503', $this->utc(0));
+        $this->outbox->expects($this->once())->method('retryLater')->with(1, 'lease-1', 1, 0, $this->utc(60), 'HTTP 503', $this->utc(0));
         $this->outbox->expects($this->once())->method('markSent')->with(2, 'lease-2', 1, $this->utc(0));
 
         $this->assertSame(['sent' => 1, 'retry' => 1, 'failed' => 0, 'throttled' => 0], $this->sender()->sendDue(20));
@@ -170,7 +213,7 @@ class OutboxSenderTest extends TestCase
         $this->outbox->method('claimNext')->willReturnOnConsecutiveCalls($this->row(1, 2), $this->row(2));
         $this->curl->method('getStatus')->willReturn(429);
         $this->curl->expects($this->once())->method('post');
-        $this->outbox->expects($this->once())->method('retryLater')->with(1, 'lease-1', 2, $this->utc(60), 'HTTP 429', $this->utc(0));
+        $this->outbox->expects($this->once())->method('retryLater')->with(1, 'lease-1', 2, 0, $this->utc(60), 'HTTP 429', $this->utc(0));
 
         $this->assertSame(['sent' => 0, 'retry' => 0, 'failed' => 0, 'throttled' => 1], $this->sender()->sendDue(20));
     }
@@ -179,7 +222,7 @@ class OutboxSenderTest extends TestCase
     {
         $this->outbox->method('claimNext')->willReturnOnConsecutiveCalls($this->row(1), null);
         $this->curl->method('post')->willThrowException(new \Exception('Operation timed out after 30001 milliseconds'));
-        $this->outbox->expects($this->once())->method('retryLater')->with(1, 'lease-1', 1, $this->utc(60), $this->stringContains('timed out'), $this->utc(0));
+        $this->outbox->expects($this->once())->method('retryLater')->with(1, 'lease-1', 1, 0, $this->utc(60), $this->stringContains('timed out'), $this->utc(0));
 
         $this->sender()->sendDue(20);
     }
@@ -211,7 +254,7 @@ class OutboxSenderTest extends TestCase
     {
         $this->outbox->method('claimNext')->willReturnOnConsecutiveCalls($this->row(1), null);
         $this->curl->expects($this->never())->method('post');
-        $this->outbox->expects($this->once())->method('retryLater')->with(1, 'lease-1', 1, $this->utc(60), 'Webhook URL or secure token is not usable', $this->utc(0));
+        $this->outbox->expects($this->once())->method('retryLater')->with(1, 'lease-1', 1, 0, $this->utc(60), 'Webhook URL or secure token is not usable', $this->utc(0));
 
         $this->sender(null)->sendDue(20);
     }
@@ -221,7 +264,7 @@ class OutboxSenderTest extends TestCase
         $this->endpoint->method('forStore')->willThrowException(new \RuntimeException('store not found'));
         $this->outbox->method('claimNext')->willReturnOnConsecutiveCalls($this->row(1), null);
         $this->curl->expects($this->never())->method('post');
-        $this->outbox->expects($this->once())->method('retryLater')->with(1, 'lease-1', 1, $this->utc(60), $this->anything(), $this->utc(0));
+        $this->outbox->expects($this->once())->method('retryLater')->with(1, 'lease-1', 1, 0, $this->utc(60), $this->anything(), $this->utc(0));
 
         $this->sender()->sendDue(20);
     }
