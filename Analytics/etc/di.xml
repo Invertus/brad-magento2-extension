@@ -32,4 +32,28 @@
         </arguments>
     </type>
 
+    <type name="BradSearch\Analytics\Observer\CustomerDeleted">
+        <arguments>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\DebugLogger</argument>
+        </arguments>
+    </type>
+
+    <type name="BradSearch\Analytics\Model\ShopperDeletions\Endpoint">
+        <arguments>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\DebugLogger</argument>
+        </arguments>
+    </type>
+
+    <type name="BradSearch\Analytics\Model\ShopperDeletions\OutboxSender">
+        <arguments>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\DebugLogger</argument>
+        </arguments>
+    </type>
+
+    <type name="BradSearch\Analytics\Cron\SendShopperDeletions">
+        <arguments>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\DebugLogger</argument>
+        </arguments>
+    </type>
+
 </config>

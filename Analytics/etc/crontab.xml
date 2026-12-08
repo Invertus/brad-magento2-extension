@@ -12,5 +12,10 @@
              method="execute">
             <schedule>* * * * *</schedule>
         </job>
+        <job name="bradsearch_send_shopper_deletions"
+             instance="BradSearch\Analytics\Cron\SendShopperDeletions"
+             method="execute">
+            <schedule>* * * * *</schedule>
+        </job>
     </group>
 </config>
