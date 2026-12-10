@@ -76,6 +76,18 @@ class BradProductsTest extends IntegrationTestCase
         $this->assertSame([$this->productId('BRAD-IT-GAMMA')], $this->resendMarks());
     }
 
+    public function testAPagePastTheEndStandsForTheIdsFromTheLastProductOn(): void
+    {
+        $this->startLiveSync();
+        $this->forgetResendMarks();
+        $this->rename('BRAD-IT-ALPHA');
+        $this->rename('BRAD-IT-GAMMA');
+
+        $this->assertSame([], $this->pageSkus(1, 9));
+
+        $this->assertSame([$this->productId('BRAD-IT-GAMMA')], $this->resendMarks());
+    }
+
     /**
      * The store has a sync cursor only after its first sync run; without one bradProducts records nothing.
      */
