@@ -183,13 +183,34 @@ class BradProducts implements ResolverInterface
         $items = [];
         $skipped = 0;
         $fetchedIds = [];
-        $previousLastId = null;
+        $products = [];
         foreach ($collection as $product) {
-            $entityId = $product->getId();
-            if ($readsPreviousLast && $previousLastId === null) {
-                $previousLastId = (int)$entityId;
-                continue;
+            $products[] = $product;
+        }
+
+        $previousLastId = null;
+        $rangeHasEnd = true;
+        if ($readsPreviousLast) {
+            if (count($products) === $pageSize + 1) {
+                $previousLastId = (int)array_shift($products)->getId();
+            } else {
+                // Fewer rows than asked for: the last page, or a module took rows out after load. The first
+                // row left may then be a product of this page, so the previous page's last one is looked up.
+                $previousLastId = $this->previousPageLastId($collection, $currentPage * $pageSize);
+                $firstId = $products === [] ? $previousLastId : (int)$products[0]->getId();
+                if ($products !== [] && $firstId === $previousLastId) {
+                    array_shift($products);
+                } elseif ($firstId !== $previousLastId) {
+                    // The two reads disagree on where the page starts, so the range takes the earlier
+                    // start and no end: too wide a range only sends a changed product once more.
+                    $previousLastId = min($previousLastId, $firstId);
+                    $rangeHasEnd = false;
+                }
             }
+        }
+
+        foreach ($products as $product) {
+            $entityId = $product->getId();
             $fetchedIds[] = (int)$entityId;
 
             try {
@@ -213,15 +234,11 @@ class BradProducts implements ResolverInterface
             if ($namedIds !== null) {
                 $this->fetchRecorder->record($storeId, $syncCursor, array_merge($namedIds, $fetchedIds));
             } else {
-                $rangeStart = 0;
-                if ($currentPage > 0) {
-                    $rangeStart = $previousLastId ?? $this->previousPageLastId($collection, $currentPage * $pageSize);
-                }
                 $this->fetchRecorder->recordRange(
                     $storeId,
                     $syncCursor,
-                    $rangeStart,
-                    count($fetchedIds) === $pageSize ? max($fetchedIds) : null
+                    $previousLastId ?? 0,
+                    $rangeHasEnd && count($fetchedIds) === $pageSize ? max($fetchedIds) : null
                 );
             }
         }
@@ -253,7 +270,7 @@ class BradProducts implements ResolverInterface
     /**
      * The id this collection now has just before $offset, so a page's range starts where the previous page
      * ended even when products between the two were missing when this page was read. Only for a page that
-     * loaded no row at all, so past the end; any other page read that row itself.
+     * loaded fewer rows than it asked for; a full page read that row itself.
      *
      * @param Collection $collection
      * @param int $offset

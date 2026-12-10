@@ -142,25 +142,53 @@ class BradProductsResolveTest extends TestCase
         $this->assertSame(0, $result['skipped_count']);
     }
 
-    public function testAShortLaterPageHasNoEnd(): void
+    public function testAShortLaterPageLooksUpThePreviousPagesLastProduct(): void
     {
         $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
         $this->priceCalculator->method('calculate')->willReturn(null);
         $this->collectionYields([$this->product(4), $this->product(5)]);
-        $this->recordSelectLimits();
+        $limits = $this->previousLastLookupReturns('4');
         $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 4, null);
 
         $result = $this->resolve(['pageSize' => 2, 'currentPage' => 1]);
 
+        $this->assertSame([[3, 1], [1, 1]], $limits->getArrayCopy(), 'the page, then the one row before it');
         $this->assertSame([5], array_column($result['items'], 'entity_id'));
+    }
+
+    public function testAProductIsKeptWhenThePreviousPagesLastOneWasTakenOutAfterLoad(): void
+    {
+        $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
+        $this->priceCalculator->method('calculate')->willReturn(null);
+        // The query read 4, 5 and 6; a module then took 4 out, so 5 is the first row left.
+        $this->collectionYields([$this->product(5), $this->product(6)]);
+        $this->previousLastLookupReturns('4');
+        $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 4, null);
+
+        $result = $this->resolve(['pageSize' => 2, 'currentPage' => 1]);
+
+        $this->assertSame([5, 6], array_column($result['items'], 'entity_id'));
+    }
+
+    public function testOnlyTheFirstRowIsEverLeftOut(): void
+    {
+        $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
+        $this->priceCalculator->method('calculate')->willReturn(null);
+        $this->collectionYields([$this->product(4), $this->product(5), $this->product(6)]);
+        // The catalog changed between the page's query and the lookup, which now answers a product of the page.
+        $this->previousLastLookupReturns('5');
+        $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 4, null);
+
+        $result = $this->resolve(['pageSize' => 3, 'currentPage' => 1]);
+
+        $this->assertSame([4, 5, 6], array_column($result['items'], 'entity_id'));
     }
 
     public function testAnEmptyPageRightAfterTheLastProductStartsAtThatProduct(): void
     {
         $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
         $this->collectionYields([$this->product(4)]);
-        $this->recordSelectLimits();
-        $this->collection->expects($this->never())->method('getConnection');
+        $this->previousLastLookupReturns('4');
         $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 4, null);
 
         $result = $this->resolve(['pageSize' => 2, 'currentPage' => 1]);
@@ -172,12 +200,7 @@ class BradProductsResolveTest extends TestCase
     {
         $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
         $this->collectionYields([]);
-        $select = $this->createMock(Select::class);
-        $select->method($this->anything())->willReturnSelf();
-        $this->collection->method('getSelect')->willReturn($select);
-        $connection = $this->createMock(AdapterInterface::class);
-        $connection->method('fetchOne')->willReturnOnConsecutiveCalls(false, '77');
-        $this->collection->method('getConnection')->willReturn($connection);
+        $this->previousLastLookupReturns(false, '77');
         $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 77, null);
 
         $this->resolve(['pageSize' => 2, 'currentPage' => 9]);
@@ -339,6 +362,24 @@ class BradProductsResolveTest extends TestCase
     }
 
     /**
+     * What the lookup of the previous page's last product reads, one value per query. Fails the test when
+     * the lookup runs more or fewer queries than that.
+     *
+     * @param string|false ...$ids
+     * @return ArrayObject Every limit set on the select, as [count, offset]
+     */
+    private function previousLastLookupReturns(...$ids): ArrayObject
+    {
+        $limits = $this->recordSelectLimits();
+        $connection = $this->createMock(AdapterInterface::class);
+        $connection->expects($this->exactly(count($ids)))->method('fetchOne')
+            ->willReturnOnConsecutiveCalls(...$ids);
+        $this->collection->method('getConnection')->willReturn($connection);
+
+        return $limits;
+    }
+
+    /**
      * The collection's select, recording every limit set on it as [count, offset]
      */
     private function recordSelectLimits(): ArrayObject
@@ -349,6 +390,9 @@ class BradProductsResolveTest extends TestCase
             $limits[] = [$count, $offset];
             return $select;
         });
+        foreach (['reset', 'columns', 'order'] as $chained) {
+            $select->method($chained)->willReturnSelf();
+        }
         $this->collection->method('getSelect')->willReturn($select);
 
         return $limits;
