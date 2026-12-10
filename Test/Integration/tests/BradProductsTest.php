@@ -6,6 +6,8 @@ declare(strict_types=1);
 
 namespace BradSearch\Test\Integration;
 
+use PDO;
+
 /**
  * bradProducts is the sync's product listing: open with the private API key, closed without it.
  */
@@ -13,6 +15,12 @@ class BradProductsTest extends IntegrationTestCase
 {
     // Pages count from 0, as the sync asks for them (the schema's default of 1 is the second page).
     private const QUERY = 'query { bradProducts(pageSize: 50, currentPage: 0) { total_count items { sku name } } }';
+
+    protected function setUp(): void
+    {
+        // A run stopped inside the test that disables Beta would leave it disabled for every later run.
+        $this->setStatus($this->productId('BRAD-IT-BETA'), 1);
+    }
 
     public function testReturnsTheSeededProductsWithAValidApiKey(): void
     {
@@ -41,7 +49,7 @@ class BradProductsTest extends IntegrationTestCase
     {
         $this->startLiveSync();
         $beta = $this->productId('BRAD-IT-BETA');
-        $this->db()->prepare('DELETE FROM bradsearch_resend_product WHERE product_id = ?')->execute([$beta]);
+        $this->forgetResendMarks();
 
         // Disabled after page 0 would have been read: Beta is on no page now, and its change is not sent yet.
         $this->setStatus($beta, 2);
@@ -52,11 +60,20 @@ class BradProductsTest extends IntegrationTestCase
         }
 
         $this->assertSame(['BRAD-IT-GAMMA'], $skus);
-        $marked = $this->db()->prepare(
-            'SELECT COUNT(*) FROM bradsearch_resend_product WHERE store_id = ? AND product_id = ?'
-        );
-        $marked->execute([self::DEFAULT_STORE_ID, $beta]);
-        $this->assertSame(1, (int)$marked->fetchColumn(), 'the page stands for every id after Alpha, so for Beta');
+        $this->assertSame([$beta], $this->resendMarks(), 'the page stands for the ids from Alpha to Gamma');
+    }
+
+    public function testAPageDoesNotStandForProductsBeforeThePreviousPagesLastOne(): void
+    {
+        $this->startLiveSync();
+        $this->forgetResendMarks();
+        $this->rename('BRAD-IT-ALPHA');
+        $this->rename('BRAD-IT-GAMMA');
+
+        $this->assertSame(['BRAD-IT-GAMMA'], $this->pageSkus(1, 2));
+
+        // The range starts at Beta, the previous page's last product, so Alpha's change is not this page's.
+        $this->assertSame([$this->productId('BRAD-IT-GAMMA')], $this->resendMarks());
     }
 
     /**
@@ -69,6 +86,9 @@ class BradProductsTest extends IntegrationTestCase
             'request' => ['method' => 'POST', 'urlPath' => '/webhook/products'],
             'response' => ['status' => 200, 'jsonBody' => ['status' => 'ok']],
         ]);
+        // Magento's index job first: the sync holds a changed product until Magento has indexed it, and a
+        // fetched product that is held is marked whatever the page's range.
+        $this->runCronJob('index', 'indexer_update_all_views');
         $this->runCronJob('default', 'bradsearch_sync_changed_products');
 
         $cursor = $this->db()->prepare('SELECT last_version_id FROM bradsearch_sync_state WHERE store_id = ?');
@@ -111,7 +131,40 @@ class BradProductsTest extends IntegrationTestCase
              WHERE v.entity_id = ? AND v.store_id = 0"
         );
         $statement->execute([$status, $productId]);
-        $this->assertSame(1, $statement->rowCount(), "Status of product $productId not changed");
+    }
+
+    /**
+     * Change a product's name in the database, keeping its words. Magento's triggers log the change.
+     */
+    private function rename(string $sku): void
+    {
+        $statement = $this->db()->prepare(
+            "UPDATE catalog_product_entity_varchar v
+             JOIN eav_attribute a ON a.attribute_id = v.attribute_id AND a.attribute_code = 'name'
+                 AND a.entity_type_id = 4
+             SET v.value = CONCAT(SUBSTRING_INDEX(v.value, ' #', 1), ?)
+             WHERE v.entity_id = ? AND v.store_id = 0"
+        );
+        $statement->execute([' #' . uniqid(), $this->productId($sku)]);
+        $this->assertSame(1, $statement->rowCount(), "Name of $sku not changed");
+    }
+
+    private function forgetResendMarks(): void
+    {
+        $this->db()->exec('DELETE FROM bradsearch_resend_product');
+    }
+
+    /**
+     * @return int[] The products marked to be sent again, in id order
+     */
+    private function resendMarks(): array
+    {
+        $statement = $this->db()->prepare(
+            'SELECT product_id FROM bradsearch_resend_product WHERE store_id = ? ORDER BY product_id'
+        );
+        $statement->execute([self::DEFAULT_STORE_ID]);
+
+        return array_map('intval', $statement->fetchAll(PDO::FETCH_COLUMN));
     }
 
     public function testRejectsARequestWithoutApiKey(): void

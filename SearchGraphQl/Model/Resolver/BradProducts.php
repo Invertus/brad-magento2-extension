@@ -257,7 +257,7 @@ class BradProducts implements ResolverInterface
      *
      * @param Collection $collection
      * @param int $offset
-     * @return int 0 when the collection has fewer products than $offset
+     * @return int 0 when the collection is empty
      */
     private function previousPageLastId(Collection $collection, int $offset): int
     {
