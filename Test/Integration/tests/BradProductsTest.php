@@ -22,6 +22,12 @@ class BradProductsTest extends IntegrationTestCase
         $this->setStatus($this->productId('BRAD-IT-BETA'), 1);
     }
 
+    protected function tearDown(): void
+    {
+        $this->restoreNames();
+        $this->forgetResendMarks();
+    }
+
     public function testReturnsTheSeededProductsWithAValidApiKey(): void
     {
         $response = $this->graphQl(self::QUERY, [], ['X-BradSearch-Api-Key' => self::PRIVATE_API_KEY]);
@@ -159,6 +165,17 @@ class BradProductsTest extends IntegrationTestCase
         );
         $statement->execute([' #' . uniqid(), $this->productId($sku)]);
         $this->assertSame(1, $statement->rowCount(), "Name of $sku not changed");
+    }
+
+    private function restoreNames(): void
+    {
+        $this->db()->exec(
+            "UPDATE catalog_product_entity_varchar v
+             JOIN eav_attribute a ON a.attribute_id = v.attribute_id AND a.attribute_code = 'name'
+                 AND a.entity_type_id = 4
+             SET v.value = SUBSTRING_INDEX(v.value, ' #', 1)
+             WHERE v.store_id = 0 AND v.value LIKE '% #%'"
+        );
     }
 
     private function forgetResendMarks(): void
