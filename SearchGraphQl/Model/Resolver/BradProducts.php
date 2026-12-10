@@ -169,14 +169,27 @@ class BradProducts implements ResolverInterface
         // between pages mid-run and never be seen. entity_id is immutable, so its order is stable.
         $collection->addAttributeToSort('entity_id', Collection::SORT_ORDER_ASC);
 
-        $collection->setPageSize($pageSize);
-        $collection->setCurPage($currentPage + 1);
+        // A recorded page range starts at the previous page's last product. Finding it with a second
+        // query walks the same rows as the page itself, so the page reads one row earlier instead.
+        // Magento sets its own limit only when a page size is set.
+        $readsPreviousLast = $syncCursor !== null && $namedIds === null && $currentPage > 0;
+        if ($readsPreviousLast) {
+            $collection->getSelect()->limit($pageSize + 1, $currentPage * $pageSize - 1);
+        } else {
+            $collection->setPageSize($pageSize);
+            $collection->setCurPage($currentPage + 1);
+        }
 
         $items = [];
         $skipped = 0;
         $fetchedIds = [];
+        $previousLastId = null;
         foreach ($collection as $product) {
             $entityId = $product->getId();
+            if ($readsPreviousLast && $previousLastId === null) {
+                $previousLastId = (int)$entityId;
+                continue;
+            }
             $fetchedIds[] = (int)$entityId;
 
             try {
@@ -200,10 +213,14 @@ class BradProducts implements ResolverInterface
             if ($namedIds !== null) {
                 $this->fetchRecorder->record($storeId, $syncCursor, array_merge($namedIds, $fetchedIds));
             } else {
+                $rangeStart = 0;
+                if ($currentPage > 0) {
+                    $rangeStart = $previousLastId ?? $this->previousPageLastId($collection, $currentPage * $pageSize);
+                }
                 $this->fetchRecorder->recordRange(
                     $storeId,
                     $syncCursor,
-                    $currentPage === 0 ? 0 : $this->previousPageLastId($collection, $currentPage * $pageSize),
+                    $rangeStart,
                     count($fetchedIds) === $pageSize ? max($fetchedIds) : null
                 );
             }
@@ -235,7 +252,8 @@ class BradProducts implements ResolverInterface
      */
     /**
      * The id this collection now has just before $offset, so a page's range starts where the previous page
-     * ended even when products between the two were missing when this page was read
+     * ended even when products between the two were missing when this page was read. Only for a page that
+     * loaded no row at all, so past the end; any other page read that row itself.
      *
      * @param Collection $collection
      * @param int $offset
