@@ -342,14 +342,25 @@ class BradProductsResolveTest extends TestCase
 
     public function testAnEmptyPageIsNotPreloaded(): void
     {
-        $calculator = $this->createMockForIntersectionOfInterfaces(
-            [PriceCalculatorInterface::class, PricePreloaderInterface::class]
-        );
+        $calculator = new class implements PriceCalculatorInterface, PricePreloaderInterface {
+            public int $preloads = 0;
+
+            public function preload(array $products, int $storeId): void
+            {
+                $this->preloads++;
+            }
+
+            public function calculate(ProductInterface $product, int $storeId): ?CalculatedPriceInterface
+            {
+                return null;
+            }
+        };
         $this->resolver = $this->resolverWith($calculator);
-        $calculator->expects($this->never())->method('preload');
         $this->collectionYields([]);
 
         $this->resolve(['pageSize' => 2, 'currentPage' => 0]);
+
+        $this->assertSame(0, $calculator->preloads);
     }
 
     public function testAProductThatCannotBePricedIsLeftOutAndCounted(): void
