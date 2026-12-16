@@ -9,3 +9,7 @@ type StoreConfig {
 type Customer {
     bradsearch_customer_id: Int @resolver(class: "BradSearch\\Analytics\\Model\\Resolver\\CustomerId") @doc(description: "The signed-in customer's own ID, as sent in BradSearch order events. Null for guests.")
 }
+
+type Mutation {
+    bradsearchVisitor(vid: String! @doc(description: "The visitor ID the storefront script created (lowercase UUID v4).")): Boolean @resolver(class: "BradSearch\\Analytics\\Model\\Resolver\\Visitor") @doc(description: "Sets the bradsearch_vid cookie for 400 days from the server. Only echoes a valid ID back; never creates one.")
+}
