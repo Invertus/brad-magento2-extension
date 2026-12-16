@@ -60,6 +60,7 @@ The tests run in the magento container with Magento's PHPUnit.
 | `ProductSearchTest` | A `ProductSearch` operation returns the products and order WireMock gives, with the request's correlation id; another operation name is answered by Magento (OpenSearch) and does not call BradSearch |
 | `BradProductsContractTest` | The answer to the exact products query and variables brad-app sends has the shape of the shared contract fixture (`fixtures/contract/products.json`, a copy of the brad-search-php-sdk one, whose `MagentoContractFixtureTest` ties it to the SDK's query). `bin/seed-contract-product.php` gives one product a category, descriptions and a custom attribute, and the test checks they come back. The answer to brad-app's health query (`storeConfig`) is held to `fixtures/contract/health.json` the same way |
 | `SyncCronTest` | After a product changes, the `bradsearch_sync_changed_products` job (run as Magento's cron runs it, from `crontab.xml`) posts the product id to the webhook once |
+| `CatalogCheckTest` | The nightly catalog check sends a product changed or deleted without a changelog row once, nothing for an unchanged catalog, and every product after a tax rate change. Report mode sends and stores nothing. BradSearch reading the batch back is noted for the next one |
 
 Not covered: the ElasticSuite resolver. `di.xml` attaches the same plugin to it when ElasticSuite is
 installed; this stack uses Magento's own search.

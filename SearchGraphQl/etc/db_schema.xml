@@ -53,6 +53,15 @@
             <column name="product_id"/>
         </constraint>
     </table>
+    <table name="bradsearch_catalog_check_queue" resource="default" engine="innodb" comment="BradSearch Products The Catalog Check Found Different">
+        <column xsi:type="smallint" name="store_id" unsigned="true" nullable="false" comment="Store ID"/>
+        <column xsi:type="int" name="product_id" unsigned="true" nullable="false" comment="Product ID"/>
+        <column xsi:type="smallint" name="forced" unsigned="true" nullable="false" default="0" comment="Send whatever the hash"/>
+        <constraint xsi:type="primary" referenceId="PRIMARY">
+            <column name="store_id"/>
+            <column name="product_id"/>
+        </constraint>
+    </table>
     <table name="bradsearch_stock_status" resource="default" engine="innodb" comment="BradSearch Stock Status Last Seen By The Sync">
         <column xsi:type="int" name="product_id" unsigned="true" nullable="false" comment="Product ID"/>
         <column xsi:type="smallint" name="website_id" unsigned="true" nullable="false" comment="Website ID"/>

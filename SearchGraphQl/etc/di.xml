@@ -56,6 +56,43 @@
         </arguments>
     </type>
 
+    <!-- Nightly catalog check: finds what the changelogs missed and sends it in small batches -->
+    <!-- Not the DebugLogger: the nightly result is one line per store view and must be there without debug logging. -->
+    <type name="BradSearch\SearchGraphQl\Cron\CheckCatalog">
+        <arguments>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\VirtualLogger</argument>
+        </arguments>
+    </type>
+
+    <type name="BradSearch\SearchGraphQl\Cron\SendCheckedProducts">
+        <arguments>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\DebugLogger</argument>
+        </arguments>
+    </type>
+
+    <type name="BradSearch\SearchGraphQl\Model\Sync\CatalogCheck">
+        <arguments>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\DebugLogger</argument>
+        </arguments>
+    </type>
+
+    <!-- A price calculator that reads other store-wide settings adds a providers item. -->
+    <type name="BradSearch\SearchGraphQl\Model\Sync\StoreWideSettings">
+        <arguments>
+            <argument name="providers" xsi:type="array">
+                <item name="magento_prices" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\MagentoPriceSettings</item>
+            </argument>
+        </arguments>
+    </type>
+
+    <type name="Magento\Framework\Console\CommandListInterface">
+        <arguments>
+            <argument name="commands" xsi:type="array">
+                <item name="bradsearch_catalog_check_baseline" xsi:type="object">BradSearch\SearchGraphQl\Console\Command\CatalogCheckBaseline\Proxy</item>
+            </argument>
+        </arguments>
+    </type>
+
     <type name="BradSearch\SearchGraphQl\Model\Sync\ChangelogReader">
         <arguments>
             <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\DebugLogger</argument>

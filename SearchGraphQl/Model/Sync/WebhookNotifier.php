@@ -86,6 +86,17 @@ class WebhookNotifier
     }
 
     /**
+     * Equal for store views that push to the same store in BradSearch
+     *
+     * @param int $storeId
+     * @return string
+     */
+    public function destination(int $storeId): string
+    {
+        return (string)hash('sha256', $this->getWebhookUrl($storeId) . "\n" . $this->getSecureToken($storeId));
+    }
+
+    /**
      * Send webhook notification with changed product IDs
      *
      * @param array $productIds Array of product IDs that changed

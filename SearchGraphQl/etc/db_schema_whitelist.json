@@ -58,5 +58,15 @@
         "constraint": {
             "PRIMARY": true
         }
+    },
+    "bradsearch_catalog_check_queue": {
+        "column": {
+            "store_id": true,
+            "product_id": true,
+            "forced": true
+        },
+        "constraint": {
+            "PRIMARY": true
+        }
     }
 }

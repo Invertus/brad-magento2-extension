@@ -48,6 +48,20 @@ class WebhookNotifierTest extends TestCase
         $this->assertSame('0', $this->headers['X-BradSearch-Changes-Only']);
     }
 
+    public function testStoreViewsWithOneWebhookAndTokenHaveOneDestination(): void
+    {
+        $config = $this->createMock(ScopeConfigInterface::class);
+        $config->method('getValue')->willReturnCallback(static function (string $path, string $scope, int $storeId) {
+            return substr($path, -11) === 'webhook_url' ? 'https://brad.example' : ($storeId === 3 ? 'token-b' : 'token-a');
+        });
+        $encryptor = $this->createMock(EncryptorInterface::class);
+        $encryptor->method('decrypt')->willReturnArgument(0);
+        $notifier = new WebhookNotifier($this->curl, $config, $encryptor, new NullLogger());
+
+        $this->assertSame($notifier->destination(1), $notifier->destination(2));
+        $this->assertNotSame($notifier->destination(1), $notifier->destination(3));
+    }
+
     private function notifier(): WebhookNotifier
     {
         $config = $this->createMock(ScopeConfigInterface::class);

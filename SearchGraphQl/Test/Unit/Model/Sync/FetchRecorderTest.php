@@ -8,6 +8,7 @@ namespace BradSearch\SearchGraphQl\Test\Unit\Model\Sync;
 
 use BradSearch\SearchGraphQl\Model\Sync\ChangeFilter;
 use BradSearch\SearchGraphQl\Model\Sync\ChangelogReader;
+use BradSearch\SearchGraphQl\Model\Sync\FetchGate;
 use BradSearch\SearchGraphQl\Model\Sync\FetchRecorder;
 use BradSearch\SearchGraphQl\Model\Sync\HeldProducts;
 use BradSearch\SearchGraphQl\Model\Sync\ProductRelations;
@@ -50,6 +51,9 @@ class FetchRecorderTest extends TestCase
     /** @var StockStatusSnapshot&MockObject */
     private $snapshot;
 
+    /** @var FetchGate&MockObject */
+    private $fetchGate;
+
     protected function setUp(): void
     {
         $this->connection = $this->createMock(AdapterInterface::class);
@@ -72,6 +76,17 @@ class FetchRecorderTest extends TestCase
         $this->snapshot = $this->createMock(StockStatusSnapshot::class);
         $this->snapshot->method('isAvailable')->willReturn(true);
         $this->snapshot->method('changedAmong')->willReturn([]);
+        $this->fetchGate = $this->createMock(FetchGate::class);
+    }
+
+    public function testOnlyAReadOfNamedProductsIsNotedForTheCatalogCheck(): void
+    {
+        $this->fetchGate->expects($this->once())->method('noteRead')->with([11, 12]);
+
+        $recorder = $this->recorder();
+        $recorder->record(1, [400, null], [11, 12]);
+        $recorder->recordRange(1, [400, null], 0, 100);
+        $recorder->flush();
     }
 
     public function testTheCursorsAreTheStoresSyncState(): void
@@ -378,7 +393,8 @@ class FetchRecorderTest extends TestCase
             new NullLogger(),
             $this->stockChangelogReader,
             $this->relations,
-            $this->snapshot
+            $this->snapshot,
+            $this->fetchGate
         );
     }
 }

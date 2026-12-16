@@ -103,6 +103,11 @@ class FetchRecorder
     private ?bool $snapshot = null;
 
     /**
+     * @var FetchGate
+     */
+    private FetchGate $fetchGate;
+
+    /**
      * @param ResourceConnection $resource
      * @param ChangelogReader $changelogReader
      * @param ResendProducts $resendProducts
@@ -113,6 +118,7 @@ class FetchRecorder
      * @param ChangelogReader $stockChangelogReader Reads cataloginventory_stock_cl
      * @param ProductRelations $productRelations
      * @param StockStatusSnapshot $stockStatusSnapshot
+     * @param FetchGate $fetchGate
      */
     public function __construct(
         ResourceConnection $resource,
@@ -124,7 +130,8 @@ class FetchRecorder
         LoggerInterface $logger,
         ChangelogReader $stockChangelogReader,
         ProductRelations $productRelations,
-        StockStatusSnapshot $stockStatusSnapshot
+        StockStatusSnapshot $stockStatusSnapshot,
+        FetchGate $fetchGate
     ) {
         $this->resource = $resource;
         $this->changelogReader = $changelogReader;
@@ -136,6 +143,7 @@ class FetchRecorder
         $this->stockChangelogReader = $stockChangelogReader;
         $this->productRelations = $productRelations;
         $this->stockStatusSnapshot = $stockStatusSnapshot;
+        $this->fetchGate = $fetchGate;
     }
 
     /**
@@ -254,6 +262,16 @@ class FetchRecorder
         }
 
         foreach ($fetches as [$storeId, $cursor, $productIds, $fromId, $toId]) {
+            try {
+                if ($productIds !== null) {
+                    $this->fetchGate->noteRead($productIds, time());
+                }
+            } catch (\Throwable $e) {
+                $this->logger->error('BradSearch Catalog check: Could not note that a batch was read', [
+                    'store_id' => $storeId,
+                    'error' => $e->getMessage()
+                ]);
+            }
             try {
                 $changed = array_merge(
                     $this->changedAfter($cursor, $productIds, $fromId, $toId),

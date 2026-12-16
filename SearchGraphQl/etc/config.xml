@@ -19,6 +19,7 @@
                 <enabled>0</enabled>
                 <webhook_url></webhook_url>
                 <secure_token></secure_token>
+                <catalog_check>off</catalog_check>
             </sync>
             <private_endpoint>
                 <enabled>0</enabled>

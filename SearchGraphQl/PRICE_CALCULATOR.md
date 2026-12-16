@@ -190,6 +190,25 @@ so list every attribute your calculator reads from the default-scope product
 </type>
 ```
 
+### 6. Report store-wide settings to the nightly catalog check
+
+A setting your calculator applies to every product (a coefficient, a shipping
+rate table) changes no product, so no hash moves. Implement
+`BradSearch\SearchGraphQl\Api\StoreWideSettingsProviderInterface` and return the
+values for the store view; the check sends the whole store view when they change:
+
+```xml
+<type name="BradSearch\SearchGraphQl\Model\Sync\StoreWideSettings">
+    <arguments>
+        <argument name="providers" xsi:type="array">
+            <item name="your_prices" xsi:type="object">Vendor\YourModule\Model\YourPriceSettings</item>
+        </argument>
+    </arguments>
+</type>
+```
+
+Magento's tax and currency settings are covered already.
+
 ### Enable, compile, verify
 
 ```bash

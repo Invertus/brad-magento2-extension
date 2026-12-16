@@ -13,4 +13,17 @@
             <schedule>* * * * *</schedule>
         </job>
     </group>
+    <!-- A group of its own, so a long check never delays the every-minute sync -->
+    <group id="bradsearch_catalog_check">
+        <job name="bradsearch_check_catalog"
+             instance="BradSearch\SearchGraphQl\Cron\CheckCatalog"
+             method="execute">
+            <schedule>0 1 * * *</schedule>
+        </job>
+        <job name="bradsearch_send_checked_products"
+             instance="BradSearch\SearchGraphQl\Cron\SendCheckedProducts"
+             method="execute">
+            <schedule>* * * * *</schedule>
+        </job>
+    </group>
 </config>
