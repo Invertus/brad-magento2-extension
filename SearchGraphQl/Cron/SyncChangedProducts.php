@@ -725,6 +725,10 @@ class SyncChangedProducts
             return;
         }
 
+        if ($filtered !== null) {
+            $this->markParents($storeId, $productIds);
+        }
+
         // Send webhook notification
         $success = $this->webhookNotifier->notify($productIds, $storeId, $currentVersion, $filtered !== null);
 
@@ -750,6 +754,30 @@ class SyncChangedProducts
                 'store_id' => $storeId,
                 'product_count' => count($productIds)
             ]);
+        }
+    }
+
+    /**
+     * A bundle's, grouped or configurable product's price comes from its children, but its hash holds only
+     * their ids, so the filter drops it when a child's data changes. Marked, it is sent by the next run whatever
+     * its hash. Before the push: once the child's hash is stored nothing else tells its parent changed.
+     *
+     * @param int $storeId
+     * @param int[] $productIds Changed products about to be sent
+     * @return void
+     */
+    private function markParents(int $storeId, array $productIds): void
+    {
+        if (!$this->resending) {
+            return;
+        }
+
+        $parents = array_diff(
+            array_merge([], ...array_values($this->productRelations->parentsOf($productIds))),
+            $productIds
+        );
+        if (!empty($parents)) {
+            $this->resendProducts->mark($storeId, $parents);
         }
     }
 

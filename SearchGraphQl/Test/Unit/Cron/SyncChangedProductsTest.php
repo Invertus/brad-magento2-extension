@@ -916,6 +916,27 @@ class SyncChangedProductsTest extends TestCase
         $this->cron([1])->execute();
     }
 
+    public function testTheParentOfAChangedProductIsMarkedBeforeThePushUnlessItIsSentToo(): void
+    {
+        $this->parents = [11 => [72], 12 => [73]];
+        $this->changeFilter->method('filter')
+            ->willReturn([1 => ['changed' => [11, 12, 73], 'hashes' => [11 => 'a', 12 => 'b', 73 => 'c']]]);
+        $marked = [];
+        $this->resendProducts->method('mark')->willReturnCallback(
+            static function (int $storeId, array $ids) use (&$marked): void {
+                $marked[$storeId] = array_values($ids);
+            }
+        );
+        $this->notifier->expects($this->once())->method('notify')->willReturnCallback(
+            function () use (&$marked): bool {
+                $this->assertSame([1 => [72]], $marked);
+                return true;
+            }
+        );
+
+        $this->cron([1])->execute();
+    }
+
     public function testWithoutTheStockStatusTableAParentWaitsWhileAChildIsNotStockIndexed(): void
     {
         $this->snapshotMissing();
