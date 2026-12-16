@@ -441,7 +441,7 @@ class CatalogCheckTest extends TestCase
         $this->rows = [10 => 'url'];
         $check = $this->check([10, 20], [1 => [10]]);
         $this->changed([20]);
-        $this->filter->method('claim')->with([20 => 'old'], 1)->willReturn('claim');
+        $this->filter->method('claim')->with([20 => 'old'], [20 => 'h'], 1)->willReturn('claim');
         $this->filter->expects($this->once())->method('store')->with([20 => 'h'], 1, 'claim');
 
         $check->baseline([1]);

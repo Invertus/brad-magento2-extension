@@ -963,8 +963,8 @@ class SyncChangedProductsTest extends TestCase
             ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'new'], 'stored' => [11 => 'old']]]);
         $steps = [];
         $this->changeFilter->method('claim')->willReturnCallback(
-            static function (array $stored, int $storeId) use (&$steps): string {
-                $steps[] = ['claim', $stored, $storeId];
+            static function (array $stored, array $hashes, int $storeId) use (&$steps): string {
+                $steps[] = ['claim', $stored, $hashes, $storeId];
                 return 'the claim';
             }
         );
@@ -981,7 +981,7 @@ class SyncChangedProductsTest extends TestCase
         $this->cron([1])->execute();
 
         $this->assertSame(
-            [['claim', [11 => 'old'], 1], ['push'], ['store', [11 => 'new'], 1, 'the claim']],
+            [['claim', [11 => 'old'], [11 => 'new'], 1], ['push'], ['store', [11 => 'new'], 1, 'the claim']],
             $steps
         );
     }

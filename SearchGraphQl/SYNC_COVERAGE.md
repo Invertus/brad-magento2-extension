@@ -84,5 +84,6 @@ can need a second approval in BradSearch.
 
 A full sync covers these. Run one after a deployment.
 
-A change seen only by the nightly check reaches BradSearch up to a day late. A direct database edit that is made
-after a push, read by BradSearch, and undone before the next check leaves the hash as it was and is not seen.
+A change seen only by the nightly check reaches BradSearch up to a day late. A direct database edit that BradSearch
+reads and that is undone before the next check is seen: where the check sends, the products are hashed while they are
+read. Only one made and undone while a single page is being built is not.

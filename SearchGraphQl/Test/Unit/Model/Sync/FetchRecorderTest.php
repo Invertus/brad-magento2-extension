@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace BradSearch\SearchGraphQl\Test\Unit\Model\Sync;
 
+use BradSearch\SearchGraphQl\Model\Sync\CatalogCheckStores;
 use BradSearch\SearchGraphQl\Model\Sync\ChangeFilter;
 use BradSearch\SearchGraphQl\Model\Sync\ChangelogReader;
 use BradSearch\SearchGraphQl\Model\Sync\FetchGate;
@@ -53,6 +54,9 @@ class FetchRecorderTest extends TestCase
 
     /** @var FetchGate&MockObject */
     private $fetchGate;
+
+    /** @var int[] Store views whose nightly check sends */
+    private array $sending = [];
 
     protected function setUp(): void
     {
@@ -400,11 +404,39 @@ class FetchRecorderTest extends TestCase
         $recorder->flush();
     }
 
+    /**
+     * The products are compared as loaded and again once everything is read, children included.
+     */
+    public function testWhatBradSearchReadsIsComparedOnlyWhereTheCheckSends(): void
+    {
+        $this->sending = [1];
+        $this->relations = $this->createMock(ProductRelations::class);
+        $this->relations->method('childrenOf')->willReturn([10 => [20, 21]]);
+        $compared = [];
+        $this->changeFilter->method('forgetIfOther')->willReturnCallback(
+            static function (array $productIds, int $storeId) use (&$compared): void {
+                $compared[] = [$storeId, $productIds];
+            }
+        );
+        $recorder = $this->recorder();
+
+        $recorder->compare(2, [10]);
+        $this->assertSame([], $compared);
+
+        $recorder->compare(1, [10, 11]);
+        $recorder->record(1, [100, null], [10, 11]);
+        $recorder->flush();
+        $this->assertSame([[1, [10, 11, 20, 21]], [1, [10, 11, 20, 21]]], $compared);
+    }
+
     private function recorder(): FetchRecorder
     {
         $resource = $this->createMock(ResourceConnection::class);
         $resource->method('getConnection')->willReturn($this->connection);
         $resource->method('getTableName')->willReturnArgument(0);
+
+        $stores = $this->createMock(CatalogCheckStores::class);
+        $stores->method('sending')->willReturn($this->sending);
 
         return new FetchRecorder(
             $resource,
@@ -417,7 +449,8 @@ class FetchRecorderTest extends TestCase
             $this->stockChangelogReader,
             $this->relations,
             $this->snapshot,
-            $this->fetchGate
+            $this->fetchGate,
+            $stores
         );
     }
 }

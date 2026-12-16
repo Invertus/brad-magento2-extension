@@ -188,6 +188,12 @@ class BradProducts implements ResolverInterface
             $products[] = $product;
         }
 
+        if ($syncCursor !== null) {
+            $this->fetchRecorder->compare($storeId, $namedIds ?? array_map(static function ($product): int {
+                return (int)$product->getId();
+            }, $products));
+        }
+
         $previousLastId = null;
         $rangeHasEnd = true;
         if ($readsPreviousLast) {

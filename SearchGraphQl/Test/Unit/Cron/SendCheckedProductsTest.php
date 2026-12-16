@@ -64,7 +64,8 @@ class SendCheckedProductsTest extends TestCase
             return true;
         };
         $this->filter = $this->createMock(ChangeFilter::class);
-        $this->filter->method('claim')->willReturnCallback(function (array $stored, int $storeId): string {
+        $this->filter->method('claim')->willReturnCallback(function (array $stored, array $hashes, int $storeId): string {
+            $this->assertSame(array_keys($stored), array_keys($hashes));
             $this->steps[] = "claim $storeId " . implode(',', array_keys($stored));
             return "claim of $storeId";
         });

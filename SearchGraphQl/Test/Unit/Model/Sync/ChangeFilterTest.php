@@ -381,20 +381,51 @@ class ChangeFilterTest extends TestCase
         );
         $filter = $this->filter();
 
-        $claim = $filter->claim([10 => 'read', 11 => null], 7);
-        $this->assertNotSame($claim, $filter->claim([10 => 'read'], 7));
-        $this->assertSame(['store_id' => 7, 'product_id' => 10, 'hash' => $claim], $claimed[0][0][0]);
+        $claim = $filter->claim([10 => 'read', 11 => null], [10 => str_repeat('g', 64), 11 => str_repeat('h', 64)], 7);
+        $this->assertNotSame($claim, $filter->claim([10 => 'read'], [10 => 'x'], 7));
+        $this->assertSame(['store_id' => 7, 'product_id' => 10, 'hash' => $claim . str_repeat('g', 24)], $claimed[0][0][0]);
         $this->assertStringStartsWith(
-            "IF(hash = CASE product_id WHEN 10 THEN 'read' END, '$claim', 'unknown:",
+            "IF(hash = CASE product_id WHEN 10 THEN 'read' END, VALUES(hash), 'unknown:",
             $claimed[0][1]
         );
 
         $filter->store([10 => str_repeat('g', 64)], 7, $claim);
         $this->assertMatchesRegularExpression(
-            "/^IF\(hash = '$claim', CASE product_id WHEN 10 THEN 'g{48}[0-9a-f]{16}' END, 'unknown:[0-9a-f]{32}'\)$/",
+            "/^IF\(LEFT\(hash, 40\) = '$claim', CASE product_id WHEN 10 THEN 'g{48}[0-9a-f]{16}' END, 'unknown:[0-9a-f]{32}'\)$/",
             $stored[0][0]
         );
         $this->assertSame(['store_id = ?' => 7, 'product_id IN (?)' => [10]], $stored[0][1]);
+    }
+
+    /**
+     * A product changed by a direct database edit, read by BradSearch and changed back has the hash that is stored.
+     */
+    public function testAProductBradSearchReadsInAnotherStateThanItsHashSaysIsForgotten(): void
+    {
+        $this->catalog = [10 => ['sku' => 'a'], 11 => ['sku' => 'b'], 12 => ['sku' => 'c'], 13 => ['sku' => 'd'],
+            14 => ['sku' => 'e'], 15 => ['sku' => 'f']];
+        $filter = $this->filter();
+        $hashes = $filter->filter([1 => [10, 11]])[1]['hashes'];
+        $this->stored[1] = [
+            10 => $hashes[10],
+            11 => 'sending:' . str_repeat('a', 32) . substr($hashes[11], 0, 24),
+            12 => str_repeat('0', 64),
+            13 => 'sending:' . str_repeat('a', 32) . str_repeat('0', 24),
+            14 => 'unknown:' . str_repeat('a', 32),
+        ];
+        $this->connection->expects($this->once())->method('update')->with(
+            'bradsearch_product_state',
+            $this->callback(static function (array $set): bool {
+                return strpos($set['hash'], 'unknown:') === 0;
+            }),
+            [
+                'store_id = ?' => 1,
+                'product_id IN (?)' => [12, 13],
+                'hash IN (?)' => [$this->stored[1][12], $this->stored[1][13]],
+            ]
+        );
+
+        $filter->forgetIfOther([10, 11, 12, 13, 14, 15], 1);
     }
 
     public function testOnlyTheHashThatWasReadIsDropped(): void
@@ -413,7 +444,7 @@ class ChangeFilterTest extends TestCase
         $this->connection->expects($this->never())->method('insertOnDuplicate');
         $this->connection->expects($this->never())->method('update');
 
-        $this->filter()->store([], 7, $this->filter()->claim([], 7));
+        $this->filter()->store([], 7, $this->filter()->claim([], [], 7));
     }
 
     public function testTheHashVersionFollowsTheProviders(): void

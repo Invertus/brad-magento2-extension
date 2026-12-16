@@ -43,6 +43,7 @@ class ChangeFilter
      * Stored instead of a hash: equal to no hash, so the product's next check finds it changed.
      */
     private const SENDING = 'sending:';
+    private const CLAIM_LENGTH = 40;
     private const UNKNOWN = 'unknown:';
 
     /**
@@ -234,10 +235,11 @@ class ChangeFilter
      * product's next check sends it once more.
      *
      * @param array<int, string|null> $stored product id => the value filter() read
+     * @param array<int, string> $hashes product id => hash, from filter()
      * @param int $storeId
      * @return string To pass to store()
      */
-    public function claim(array $stored, int $storeId): string
+    public function claim(array $stored, array $hashes, int $storeId): string
     {
         $connection = $this->resource->getConnection();
         $table = $this->resource->getTableName(self::STATE_TABLE);
@@ -246,12 +248,15 @@ class ChangeFilter
         foreach (array_chunk($stored, self::BATCH_SIZE, true) as $batch) {
             $rows = [];
             foreach ($batch as $productId => $value) {
-                $rows[] = ['store_id' => $storeId, 'product_id' => (int)$productId, 'hash' => $claim];
+                $rows[] = [
+                    'store_id' => $storeId,
+                    'product_id' => (int)$productId,
+                    'hash' => $claim . $this->claimed($hashes[$productId]),
+                ];
             }
             $connection->insertOnDuplicate($table, $rows, ['hash' => new Expression(sprintf(
-                'IF(hash = %s, %s, %s)',
+                'IF(hash = %s, VALUES(hash), %s)',
                 $this->valueOf($batch),
-                $connection->quote($claim),
                 $connection->quote($this->unknown())
             ))]);
         }
@@ -280,7 +285,8 @@ class ChangeFilter
             $connection->update(
                 $table,
                 ['hash' => new Expression(sprintf(
-                    'IF(hash = %s, %s, %s)',
+                    'IF(LEFT(hash, %d) = %s, %s, %s)',
+                    self::CLAIM_LENGTH,
                     $connection->quote($claim),
                     $this->valueOf($values),
                     $connection->quote($this->unknown())
@@ -336,6 +342,52 @@ class ChangeFilter
                 ['store_id = ?' => $storeId, 'product_id IN (?)' => $batch]
             );
         }
+    }
+
+    /**
+     * Called while BradSearch reads these products. One whose data is not what its hash says may have been read in
+     * between two changes: changed back before the next check, its hash is the stored one again and BradSearch keeps
+     * what it read. With an unknown state it is sent once more.
+     *
+     * @param int[] $productIds
+     * @param int $storeId
+     * @return void
+     */
+    public function forgetIfOther(array $productIds, int $storeId): void
+    {
+        $filtered = $this->filter([$storeId => $productIds])[$storeId];
+        $other = [];
+        foreach ($filtered['moved'] as $productId) {
+            $value = $filtered['stored'][$productId];
+            if ($value === null || strpos($value, self::UNKNOWN) === 0
+                || (strpos($value, self::SENDING) === 0
+                    && substr($value, self::CLAIM_LENGTH) === $this->claimed($filtered['hashes'][$productId]))
+            ) {
+                continue;
+            }
+            $other[$productId] = $value;
+        }
+
+        foreach (array_chunk($other, self::BATCH_SIZE, true) as $batch) {
+            $this->resource->getConnection()->update(
+                $this->resource->getTableName(self::STATE_TABLE),
+                ['hash' => $this->unknown()],
+                [
+                    'store_id = ?' => $storeId,
+                    'product_id IN (?)' => array_keys($batch),
+                    'hash IN (?)' => array_values($batch),
+                ]
+            );
+        }
+    }
+
+    /**
+     * @param string $hash
+     * @return string What a claim keeps of the hash it was made for
+     */
+    private function claimed(string $hash): string
+    {
+        return (string)substr($hash, 0, 64 - self::CLAIM_LENGTH);
     }
 
     /**

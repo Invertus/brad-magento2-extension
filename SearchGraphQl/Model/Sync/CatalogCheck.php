@@ -253,7 +253,7 @@ class CatalogCheck
             $this->changeFilter->store(
                 $result['hashes'],
                 $storeId,
-                $this->changeFilter->claim($result['stored'], $storeId)
+                $this->changeFilter->claim($result['stored'], $result['hashes'], $storeId)
             );
             $this->fingerprints->save($storeId, RelatedFingerprints::PRODUCT, $rows);
 

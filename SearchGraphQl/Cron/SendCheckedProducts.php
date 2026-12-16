@@ -221,7 +221,7 @@ class SendCheckedProducts
             foreach ($filtered as $id => $result) {
                 // Before the claim: once a child's new hash can be stored nothing else tells its parent changed.
                 $this->queueParents($id, $result['moved'], $productIds);
-                $claims[$id] = $this->changeFilter->claim($result['stored'], $id);
+                $claims[$id] = $this->changeFilter->claim($result['stored'], $result['hashes'], $id);
             }
             $this->gate->close($productIds, time());
             if (!$this->webhookNotifier->notify($productIds, $storeId, 0, true)) {

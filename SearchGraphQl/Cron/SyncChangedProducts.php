@@ -730,7 +730,7 @@ class SyncChangedProducts
         $claim = '';
         if ($filtered !== null) {
             $this->markParents($storeId, $productIds);
-            $claim = $this->changeFilter->claim($filtered['stored'], $storeId);
+            $claim = $this->changeFilter->claim($filtered['stored'], $filtered['hashes'], $storeId);
         }
 
         // Send webhook notification

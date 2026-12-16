@@ -519,6 +519,39 @@ class CatalogCheckTest extends IntegrationTestCase
         $this->assertSame([[$id], [$id], [$id]], $this->pushedIds());
     }
 
+    /**
+     * Disabled by a direct database edit, read as gone by BradSearch, then enabled again the same way: its hash is
+     * the stored one, though BradSearch no longer has it.
+     */
+    public function testADirectEditReadByBradSearchAndUndoneBeforeTheNextCheckIsSent(): void
+    {
+        $id = $this->productId('BRAD-IT-BETA');
+        $this->setStatusWithoutTriggers($id, 2);
+        $this->readAsBradSearch($id);
+        $this->setStatusWithoutTriggers($id, 1);
+
+        $this->checkAndSend();
+
+        $this->assertSame([[$id]], $this->pushedIds());
+    }
+
+    public function testADirectEditReadWhileThePushIsOpenAndThenUndoneIsSent(): void
+    {
+        $id = $this->productId('BRAD-IT-BETA');
+        $this->queue($id);
+        $this->whileAPushIsOpen(function () use ($id): void {
+            $this->setStatusWithoutTriggers($id, 2);
+            $this->readAsBradSearch($id);
+            $this->setStatusWithoutTriggers($id, 1);
+        });
+        $this->assertSame([[$id]], $this->pushedIds());
+        $this->openGate();
+
+        $this->checkAndSend();
+
+        $this->assertSame([[$id], [$id]], $this->pushedIds());
+    }
+
     public function testAProductThatCouldNotBeBuiltWhileThePushWasOpenIsSentAgain(): void
     {
         $id = $this->productId('BRAD-IT-BETA');
@@ -819,6 +852,23 @@ class CatalogCheckTest extends IntegrationTestCase
     {
         $this->db()->exec("DELETE FROM flag
             WHERE flag_code IN ('bradsearch_catalog_check_batch', 'bradsearch_catalog_check_order')");
+    }
+
+    private function readAsBradSearch(int $productId): void
+    {
+        $this->assertNoGraphQlErrors($this->graphQl(
+            "{ bradProducts(filter: {entity_id: {in: [\"$productId\"]}}, pageSize: 300) { items { id } } }",
+            [],
+            ['X-BradSearch-Api-Key' => self::PRIVATE_API_KEY]
+        ));
+    }
+
+    private function setStatusWithoutTriggers(int $productId, int $status): void
+    {
+        $this->withoutTriggers('catalog_product_entity_int', static function (\PDO $db) use ($productId, $status): void {
+            $db->exec("UPDATE catalog_product_entity_int SET value = $status WHERE entity_id = $productId AND attribute_id =
+                (SELECT attribute_id FROM eav_attribute WHERE attribute_code = 'status' AND entity_type_id = 4)");
+        });
     }
 
     private function changeNameWithoutTriggers(string $sku): void

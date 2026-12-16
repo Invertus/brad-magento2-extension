@@ -23,6 +23,10 @@ use Psr\Log\LoggerInterface;
  * does a fetched product whose stock status differs from the status the sync last saw: some writers
  * change it with no changelog row.
  *
+ * A direct database edit leaves no changelog row. Where the nightly catalog check sends, the fetched products and
+ * their children are therefore also hashed, once when the request has loaded them and once at its end, and one whose
+ * data is not what its stored hash says is forgotten, so the next check sends it.
+ *
  * A product the request could not build did not reach BradSearch, so its stored hash is forgotten and
  * its next changelog entry sends it again. It is not marked: a product that keeps failing would then
  * be sent on every run.
@@ -113,6 +117,16 @@ class FetchRecorder
     private FetchGate $fetchGate;
 
     /**
+     * @var CatalogCheckStores
+     */
+    private CatalogCheckStores $catalogCheckStores;
+
+    /**
+     * @var int[]|null
+     */
+    private ?array $checkedStoreIds = null;
+
+    /**
      * @param ResourceConnection $resource
      * @param ChangelogReader $changelogReader
      * @param ResendProducts $resendProducts
@@ -124,6 +138,7 @@ class FetchRecorder
      * @param ProductRelations $productRelations
      * @param StockStatusSnapshot $stockStatusSnapshot
      * @param FetchGate $fetchGate
+     * @param CatalogCheckStores $catalogCheckStores
      */
     public function __construct(
         ResourceConnection $resource,
@@ -136,7 +151,8 @@ class FetchRecorder
         ChangelogReader $stockChangelogReader,
         ProductRelations $productRelations,
         StockStatusSnapshot $stockStatusSnapshot,
-        FetchGate $fetchGate
+        FetchGate $fetchGate,
+        CatalogCheckStores $catalogCheckStores
     ) {
         $this->resource = $resource;
         $this->changelogReader = $changelogReader;
@@ -149,6 +165,7 @@ class FetchRecorder
         $this->productRelations = $productRelations;
         $this->stockStatusSnapshot = $stockStatusSnapshot;
         $this->fetchGate = $fetchGate;
+        $this->catalogCheckStores = $catalogCheckStores;
     }
 
     /**
@@ -242,6 +259,64 @@ class FetchRecorder
     }
 
     /**
+     * Called once the products are loaded and before they are built, and again by flush(): the two together see a
+     * change made before or while the products are built.
+     *
+     * @param int $storeId
+     * @param int[]|null $productIds Null for the id range
+     * @param int $fromId
+     * @param int|null $toId
+     * @return void
+     */
+    public function compare(int $storeId, ?array $productIds, int $fromId = 0, ?int $toId = null): void
+    {
+        try {
+            if ($this->checkedStoreIds === null) {
+                $this->checkedStoreIds = $this->catalogCheckStores->sending();
+            }
+            if (!in_array($storeId, $this->checkedStoreIds, true)) {
+                return;
+            }
+            $productIds = $productIds ?? $this->idsInRange($fromId, $toId);
+            if (empty($productIds)) {
+                return;
+            }
+            $this->changeFilter->forgetIfOther(
+                array_values(array_unique(array_merge(
+                    $productIds,
+                    ...array_values($this->productRelations->childrenOf($productIds))
+                ))),
+                $storeId
+            );
+        } catch (\Throwable $e) {
+            $this->logger->error('BradSearch Catalog check: Could not compare what BradSearch reads', [
+                'store_id' => $storeId,
+                'error' => $e->getMessage()
+            ]);
+        }
+    }
+
+    /**
+     * Products in the range, also the ones a page leaves out because they are disabled
+     *
+     * @param int $fromId
+     * @param int|null $toId
+     * @return int[]
+     */
+    private function idsInRange(int $fromId, ?int $toId): array
+    {
+        $connection = $this->resource->getConnection();
+        $select = $connection->select()
+            ->from($this->resource->getTableName('catalog_product_entity'), ['entity_id'])
+            ->where('entity_id > ?', $fromId);
+        if ($toId !== null) {
+            $select->where('entity_id <= ?', $toId);
+        }
+
+        return array_map('intval', $connection->fetchCol($select));
+    }
+
+    /**
      * Run once the request has read everything it returns
      *
      * @return void
@@ -270,6 +345,7 @@ class FetchRecorder
         }
 
         foreach ($fetches as [$storeId, $cursor, $productIds, $fromId, $toId]) {
+            $this->compare($storeId, $productIds, $fromId, $toId);
             try {
                 $changed = array_merge(
                     $this->changedAfter($cursor, $productIds, $fromId, $toId),
