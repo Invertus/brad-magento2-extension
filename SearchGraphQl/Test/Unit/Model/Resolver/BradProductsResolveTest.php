@@ -10,10 +10,12 @@ use ArrayIterator;
 use ArrayObject;
 use BradSearch\SearchGraphQl\Api\Data\CalculatedPriceInterface;
 use BradSearch\SearchGraphQl\Api\PriceCalculatorInterface;
+use BradSearch\SearchGraphQl\Api\PricePreloaderInterface;
 use BradSearch\SearchGraphQl\Model\Api\Auth\ApiKeyValidator;
 use BradSearch\SearchGraphQl\Model\Price\CalculatedPriceMapper;
 use BradSearch\SearchGraphQl\Model\Resolver\BradProducts;
 use BradSearch\SearchGraphQl\Model\Sync\FetchRecorder;
+use Magento\Catalog\Api\Data\ProductInterface;
 use Magento\Catalog\Model\Product;
 use Magento\Catalog\Model\ResourceModel\Product\Collection;
 use Magento\Catalog\Model\ResourceModel\Product\CollectionFactory;
@@ -37,6 +39,7 @@ class BradProductsResolveTest extends TestCase
 {
     private BradProducts $resolver;
     private Collection&MockObject $collection;
+    private CollectionFactory&Stub $collectionFactory;
     private PriceCalculatorInterface&Stub $priceCalculator;
     private LoggerInterface&MockObject $logger;
     private FetchRecorder&MockObject $fetchRecorder;
@@ -47,30 +50,12 @@ class BradProductsResolveTest extends TestCase
         $collectionFactory = $this->createStub(CollectionFactory::class);
         $collectionFactory->method('create')->willReturn($this->collection);
 
-        $store = $this->createStub(StoreInterface::class);
-        $store->method('getId')->willReturn(1);
-        $storeManager = $this->createStub(StoreManagerInterface::class);
-        $storeManager->method('getStore')->willReturn($store);
-
-        $apiKeyValidator = $this->createStub(ApiKeyValidator::class);
-        $apiKeyValidator->method('isValidRequest')->willReturn(true);
-
+        $this->collectionFactory = $collectionFactory;
         $this->priceCalculator = $this->createStub(PriceCalculatorInterface::class);
-        $priceMapper = $this->createStub(CalculatedPriceMapper::class);
-        $priceMapper->method('toGraphQlArray')->willReturn(['final_price' => ['value' => 1.0]]);
-
         $this->logger = $this->createMock(LoggerInterface::class);
         $this->fetchRecorder = $this->createMock(FetchRecorder::class);
 
-        $this->resolver = new BradProducts(
-            $apiKeyValidator,
-            $collectionFactory,
-            $storeManager,
-            $this->priceCalculator,
-            $priceMapper,
-            $this->logger,
-            $this->fetchRecorder
-        );
+        $this->resolver = $this->resolverWith($this->priceCalculator);
     }
 
     public function testTheSyncCursorIsReadBeforeThePageLoads(): void
@@ -294,6 +279,79 @@ class BradProductsResolveTest extends TestCase
         $this->assertSame(4, $result['page_info']['total_pages']);
     }
 
+    public function testThePageIsPreloadedOnceBeforeItsFirstProductIsPriced(): void
+    {
+        $calls = [];
+        $calculator = new class ($calls) implements PriceCalculatorInterface, PricePreloaderInterface {
+            private array $calls;
+
+            public function __construct(array &$calls)
+            {
+                $this->calls = &$calls;
+            }
+
+            public function preload(array $products, int $storeId): void
+            {
+                $this->calls[] = ['preload', array_map(fn ($product) => $product->getId(), $products), $storeId];
+            }
+
+            public function calculate(ProductInterface $product, int $storeId): ?CalculatedPriceInterface
+            {
+                $this->calls[] = ['calculate', $product->getId()];
+                return null;
+            }
+        };
+        $this->resolver = $this->resolverWith($calculator);
+        $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
+        $this->collectionYields([$this->product(4), $this->product(5), $this->product(6)]);
+        $this->recordSelectLimits();
+
+        $this->resolve(['pageSize' => 2, 'currentPage' => 1]);
+
+        $this->assertSame(
+            [['preload', [5, 6], 1], ['calculate', 5], ['calculate', 6]],
+            $calls,
+            'the previous page\'s product is not preloaded'
+        );
+    }
+
+    public function testAPageIsStillPricedWhenPreloadingFails(): void
+    {
+        $calculator = new class implements PriceCalculatorInterface, PricePreloaderInterface {
+            public function preload(array $products, int $storeId): void
+            {
+                throw new RuntimeException('no such table');
+            }
+
+            public function calculate(ProductInterface $product, int $storeId): ?CalculatedPriceInterface
+            {
+                return null;
+            }
+        };
+        $this->resolver = $this->resolverWith($calculator);
+        $this->collectionYields([$this->product(5), $this->product(6)]);
+        $this->logger->expects($this->once())->method('warning')
+            ->with($this->anything(), $this->callback(fn (array $context) => $context['error'] === 'no such table'));
+        $this->fetchRecorder->expects($this->never())->method('recordFailure');
+
+        $result = $this->resolve(['pageSize' => 2, 'currentPage' => 0]);
+
+        $this->assertSame([5, 6], array_column($result['items'], 'entity_id'));
+        $this->assertSame(0, $result['skipped_count']);
+    }
+
+    public function testAnEmptyPageIsNotPreloaded(): void
+    {
+        $calculator = $this->createMockForIntersectionOfInterfaces(
+            [PriceCalculatorInterface::class, PricePreloaderInterface::class]
+        );
+        $this->resolver = $this->resolverWith($calculator);
+        $calculator->expects($this->never())->method('preload');
+        $this->collectionYields([]);
+
+        $this->resolve(['pageSize' => 2, 'currentPage' => 0]);
+    }
+
     public function testAProductThatCannotBePricedIsLeftOutAndCounted(): void
     {
         $good = $this->product(11);
@@ -396,6 +454,28 @@ class BradProductsResolveTest extends TestCase
         $this->collection->method('getSelect')->willReturn($select);
 
         return $limits;
+    }
+
+    private function resolverWith(PriceCalculatorInterface $priceCalculator): BradProducts
+    {
+        $store = $this->createStub(StoreInterface::class);
+        $store->method('getId')->willReturn(1);
+        $storeManager = $this->createStub(StoreManagerInterface::class);
+        $storeManager->method('getStore')->willReturn($store);
+        $apiKeyValidator = $this->createStub(ApiKeyValidator::class);
+        $apiKeyValidator->method('isValidRequest')->willReturn(true);
+        $priceMapper = $this->createStub(CalculatedPriceMapper::class);
+        $priceMapper->method('toGraphQlArray')->willReturn(['final_price' => ['value' => 1.0]]);
+
+        return new BradProducts(
+            $apiKeyValidator,
+            $this->collectionFactory,
+            $storeManager,
+            $priceCalculator,
+            $priceMapper,
+            $this->logger,
+            $this->fetchRecorder
+        );
     }
 
     private function product(int $entityId): Product&Stub

@@ -190,6 +190,16 @@ so list every attribute your calculator reads from the default-scope product
 </type>
 ```
 
+### 6. Load data for the whole page at once (optional)
+
+`bradProducts` prices up to 300 products per page. If your calculator runs
+its own queries for each product, also implement
+[`BradSearch\SearchGraphQl\Api\PricePreloaderInterface`](Api/PricePreloaderInterface.php)
+on it. `preload(array $products, int $storeId)` is called once per page,
+before the first `calculate()`, so you can load the data in one query.
+`calculate()` must still work for a product that was not preloaded: if
+`preload()` throws, the page logs a warning and is priced without it.
+
 ### Enable, compile, verify
 
 ```bash
