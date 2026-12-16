@@ -53,6 +53,11 @@ class WebhookNotifier
     private LoggerInterface $logger;
 
     /**
+     * @var bool
+     */
+    private bool $refused = false;
+
+    /**
      * @param Curl $curl
      * @param ScopeConfigInterface $scopeConfig
      * @param EncryptorInterface $encryptor
@@ -97,6 +102,17 @@ class WebhookNotifier
     }
 
     /**
+     * Whether BradSearch certainly did not take the last push: no request reached it, or it answered 4xx. After
+     * a timeout or a 5xx it may be reading the products all the same.
+     *
+     * @return bool
+     */
+    public function wasRefused(): bool
+    {
+        return $this->refused;
+    }
+
+    /**
      * Send webhook notification with changed product IDs
      *
      * @param array $productIds Array of product IDs that changed
@@ -114,8 +130,10 @@ class WebhookNotifier
 
         $webhookUrl = $this->getWebhookUrl($storeId);
         $secureToken = $this->getSecureToken($storeId);
+        $this->refused = false;
 
         if (empty($webhookUrl)) {
+            $this->refused = true;
             $this->logger->warning('BradSearch: Webhook URL not configured', [
                 'store_id' => $storeId
             ]);
@@ -145,6 +163,7 @@ class WebhookNotifier
                 return true;
             }
 
+            $this->refused = $statusCode >= 400 && $statusCode < 500;
             $this->logger->error('BradSearch: Webhook notification failed', [
                 'store_id' => $storeId,
                 'product_count' => count($productIds),
@@ -153,6 +172,8 @@ class WebhookNotifier
             ]);
             return false;
         } catch (\Exception $e) {
+            // curl's own words for a connection that was never made; the client passes on no error number.
+            $this->refused = preg_match('/^(Could not resolve|Failed to connect)/i', $e->getMessage()) === 1;
             $this->logger->error('BradSearch: Webhook notification exception', [
                 'store_id' => $storeId,
                 'product_count' => count($productIds),

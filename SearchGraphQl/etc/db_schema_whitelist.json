@@ -64,7 +64,11 @@
             "store_id": true,
             "product_id": true,
             "forced": true,
+            "deletion": true,
             "token": true
+        },
+        "index": {
+            "BRADSEARCH_CATALOG_CHECK_QUEUE_STORE_ID_DELETION": true
         },
         "constraint": {
             "PRIMARY": true

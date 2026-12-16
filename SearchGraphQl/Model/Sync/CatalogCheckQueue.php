@@ -9,14 +9,27 @@ namespace BradSearch\SearchGraphQl\Model\Sync;
 use Magento\Framework\App\ResourceConnection;
 
 /**
- * Products the nightly catalog check found different, waiting to be sent in small batches.
+ * Products the catalog check found different and has not sent yet.
  *
- * Not bradsearch_resend_product: the every-minute sync sends all of that table in one push, and BradSearch
- * reads a large push back with several requests at once.
+ * Not the resend marks: the every-minute sync sends all of those in one push, and BradSearch reads a push of
+ * more than 600 products with several requests at once. What is here goes out in small batches instead, see
+ * SendCheckedProducts.
+ *
+ * Also keeps the deletions the check did not trust. They are not sent until someone accepts them.
  */
 class CatalogCheckQueue
 {
     private const TABLE = 'bradsearch_catalog_check_queue';
+
+    private const BATCH_SIZE = 1000;
+
+    /**
+     * The deletion column: a product still in the catalog, a deletion that waits for someone to accept it, and
+     * one to send.
+     */
+    private const NO_DELETION = 0;
+    private const HELD = 1;
+    private const ALLOWED = 2;
 
     /**
      * @var ResourceConnection
@@ -39,64 +52,139 @@ class CatalogCheckQueue
      */
     public function add(int $storeId, array $productIds, bool $forced = false): void
     {
-        if (empty($productIds)) {
-            return;
+        // A forced product stays forced when a later check finds it again.
+        $this->write(
+            $storeId,
+            $productIds,
+            (int)$forced,
+            self::NO_DELETION,
+            $forced ? ['forced', 'token', 'deletion'] : ['token', 'deletion']
+        );
+    }
+
+    /**
+     * @param int $storeId
+     * @param int[] $productIds
+     * @return void
+     */
+    public function addDeleted(int $storeId, array $productIds): void
+    {
+        $this->write($storeId, $productIds, 0, self::ALLOWED, ['token', 'deletion']);
+    }
+
+    /**
+     * Keep deletions without sending them, even when the product was queued for another change
+     *
+     * @param int $storeId
+     * @param int[] $productIds
+     * @return void
+     */
+    public function hold(int $storeId, array $productIds): void
+    {
+        $this->write($storeId, $productIds, 0, self::HELD, ['token', 'deletion']);
+    }
+
+    /**
+     * @param int $storeId
+     * @return array<int, bool> product id => whether its deletion is held (true) or on its way (false)
+     */
+    public function deletions(int $storeId): array
+    {
+        $connection = $this->resource->getConnection();
+        $deletions = [];
+        foreach ($connection->fetchPairs(
+            $connection->select()
+                ->from($this->table(), ['product_id', 'deletion'])
+                ->where('store_id = ?', $storeId)
+                ->where('deletion IN (?)', [self::HELD, self::ALLOWED])
+        ) as $productId => $deletion) {
+            $deletions[(int)$productId] = (int)$deletion === self::HELD;
         }
 
-        // A new token at every mark, so a batch read before it does not remove it.
-        $token = bin2hex(random_bytes(16));
-        $rows = [];
-        foreach ($productIds as $productId) {
-            $rows[] = ['store_id' => $storeId, 'product_id' => $productId, 'forced' => (int)$forced, 'token' => $token];
-        }
-        // A forced product stays forced when a later check finds it again.
-        $this->resource->getConnection()->insertOnDuplicate(
+        return $deletions;
+    }
+
+    /**
+     * Send the held deletions
+     *
+     * @return int How many there were
+     */
+    public function acceptDeletions(): int
+    {
+        return $this->resource->getConnection()->update(
             $this->table(),
-            $rows,
-            $forced ? ['forced', 'token'] : ['token']
+            ['deletion' => self::ALLOWED],
+            ['deletion = ?' => self::HELD]
         );
+    }
+
+    /**
+     * Held deletions of products that are in the catalog again
+     *
+     * @param int $storeId
+     * @param int[] $productIds
+     * @return void
+     */
+    public function release(int $storeId, array $productIds): void
+    {
+        foreach (array_chunk($productIds, self::BATCH_SIZE) as $batch) {
+            $this->resource->getConnection()->delete(
+                $this->table(),
+                ['store_id = ?' => $storeId, 'product_id IN (?)' => $batch, 'deletion = ?' => self::HELD]
+            );
+        }
+    }
+
+    /**
+     * @param int $storeId
+     * @return int How many rows there were
+     */
+    public function clear(int $storeId): int
+    {
+        return $this->resource->getConnection()->delete($this->table(), ['store_id = ?' => $storeId]);
     }
 
     /**
      * @param int[] $storeIds
-     * @return int|null First of these store views with products waiting
+     * @return int[] Of these store views, the ones with products to send
      */
-    public function firstStore(array $storeIds): ?int
+    public function waiting(array $storeIds): array
     {
-        if (empty($storeIds)) {
-            return null;
-        }
-
         $connection = $this->resource->getConnection();
-        $storeId = $connection->fetchOne(
-            $connection->select()
-                ->from($this->table(), ['store_id'])
-                ->where('store_id IN (?)', $storeIds)
-                ->order('store_id ASC')
-                ->limit(1)
-        );
 
-        return $storeId === false ? null : (int)$storeId;
+        return array_values(array_filter($storeIds, function (int $storeId) use ($connection): bool {
+            return $connection->fetchOne(
+                $connection->select()
+                    ->from($this->table(), ['product_id'])
+                    ->where('store_id = ?', $storeId)
+                    ->where('deletion IN (?)', [self::NO_DELETION, self::ALLOWED])
+                    ->limit(1)
+            ) !== false;
+        }));
     }
 
     /**
-     * The first store view's next products, with the rows the other store views have for the same products
+     * A store view's next products, with the rows the other store views have for the same products
      *
      * @param int $storeId
+     * @param int $afterId Go on after this product, and from the start when there is none
      * @param int[] $storeIds Store views BradSearch reads together, $storeId among them
      * @param int $limit
      * @return array<int, array<int, array{forced: bool, token: string}>> store id => product id => its mark
      */
-    public function next(int $storeId, array $storeIds, int $limit): array
+    public function next(int $storeId, int $afterId, array $storeIds, int $limit): array
     {
         $connection = $this->resource->getConnection();
-        $productIds = $connection->fetchCol(
-            $connection->select()
-                ->from($this->table(), ['product_id'])
-                ->where('store_id = ?', $storeId)
-                ->order('product_id ASC')
-                ->limit($limit)
-        );
+        $select = $connection->select()
+            ->from($this->table(), ['product_id'])
+            ->where('store_id = ?', $storeId)
+            ->where('deletion IN (?)', [self::NO_DELETION, self::ALLOWED])
+            ->order('product_id ASC')
+            ->limit($limit);
+        $productIds = $connection->fetchCol((clone $select)->where('product_id > ?', $afterId));
+        if (empty($productIds)) {
+            $productIds = $connection->fetchCol($select);
+        }
         if (empty($productIds)) {
             return [];
         }
@@ -107,6 +195,8 @@ class CatalogCheckQueue
                 ->from($this->table(), ['store_id', 'product_id', 'forced', 'token'])
                 ->where('store_id IN (?)', $storeIds)
                 ->where('product_id IN (?)', $productIds)
+                ->where('deletion IN (?)', [self::NO_DELETION, self::ALLOWED])
+                ->order('product_id ASC')
         ) as $row) {
             $next[(int)$row['store_id']][(int)$row['product_id']] = [
                 'forced' => (bool)$row['forced'],
@@ -129,6 +219,35 @@ class CatalogCheckQueue
             $this->table(),
             ['store_id IN (?)' => $storeIds, 'product_id IN (?)' => $productIds, 'token IN (?)' => $tokens]
         );
+    }
+
+    /**
+     * @param int $storeId
+     * @param int[] $productIds
+     * @param int $forced
+     * @param int $deletion
+     * @param string[] $update Columns to write when the product is queued already
+     * @return void
+     */
+    private function write(int $storeId, array $productIds, int $forced, int $deletion, array $update): void
+    {
+        // A new token at every mark, so a batch read before it does not remove it.
+        $token = bin2hex(random_bytes(16));
+        foreach (array_chunk($productIds, self::BATCH_SIZE) as $batch) {
+            $this->resource->getConnection()->insertOnDuplicate(
+                $this->table(),
+                array_map(static function (int $productId) use ($storeId, $forced, $deletion, $token): array {
+                    return [
+                        'store_id' => $storeId,
+                        'product_id' => $productId,
+                        'forced' => $forced,
+                        'deletion' => $deletion,
+                        'token' => $token,
+                    ];
+                }, $batch),
+                $update
+            );
+        }
     }
 
     /**

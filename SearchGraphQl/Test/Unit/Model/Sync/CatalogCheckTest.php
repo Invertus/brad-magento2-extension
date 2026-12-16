@@ -8,7 +8,9 @@ namespace BradSearch\SearchGraphQl\Test\Unit\Model\Sync;
 
 use BradSearch\SearchGraphQl\Model\Sync\CatalogCheck;
 use BradSearch\SearchGraphQl\Model\Sync\CatalogCheckQueue;
+use BradSearch\SearchGraphQl\Model\Sync\CatalogCheckReport;
 use BradSearch\SearchGraphQl\Model\Sync\ChangeFilter;
+use BradSearch\SearchGraphQl\Model\Sync\FailedRanges;
 use BradSearch\SearchGraphQl\Model\Sync\ProductRelations;
 use BradSearch\SearchGraphQl\Model\Sync\RelatedDataReader;
 use BradSearch\SearchGraphQl\Model\Sync\RelatedFingerprints;
@@ -17,13 +19,15 @@ use Magento\Framework\DB\Adapter\AdapterInterface;
 use Magento\Framework\DB\Select;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
-use Psr\Log\LoggerInterface;
+use Psr\Log\NullLogger;
 
 class CatalogCheckTest extends TestCase
 {
+    use InMemoryFlags;
+
     private const COUNTS = [
         'checked' => 0, 'different' => 0, 'no_stored_hash' => 0, 'related' => 0, 'deleted' => 0,
-        'deleted_refused' => 0, 'failed' => 0,
+        'deletions_held' => 0, 'names_held' => 0, 'failed' => 0,
     ];
 
     /** @var ChangeFilter&MockObject */
@@ -52,8 +56,11 @@ class CatalogCheckTest extends TestCase
 
     private bool $seen = true;
 
-    /** @var array<int, array<string, mixed>> */
-    private array $logged = [];
+    /** @var array<int, bool> product id => whether its deletion is held */
+    private array $deletions = [];
+
+    /** @var array<int, array{0: int, 1: string, 2: string}> store id, reason, ids */
+    private array $reported = [];
 
     protected function setUp(): void
     {
@@ -79,6 +86,11 @@ class CatalogCheckTest extends TestCase
                 }
             }
         );
+        $this->fingerprints->method('hold')->willReturnCallback(
+            function (int $storeId, string $type, array $ids): void {
+                $this->writes[] = "hold $storeId $type " . count($ids);
+            }
+        );
         $this->fingerprints->method('markSeen')->willReturnCallback(function (int $storeId): void {
             $this->writes[] = "seen $storeId";
         });
@@ -91,13 +103,13 @@ class CatalogCheckTest extends TestCase
         $this->filter->expects($this->once())->method('filter')
             ->with([1 => [10, 20, 30], 2 => [10, 20, 30]])
             ->willReturn([
-                1 => ['changed' => [20, 30], 'hashes' => [20 => 'a', 30 => 'b']],
-                2 => ['changed' => [10, 20, 30], 'hashes' => [10 => 'c', 20 => 'd', 30 => 'e']],
+                1 => $this->filtered([20, 30]),
+                2 => $this->filtered([10, 20, 30]),
             ]);
 
         $counts = $check->check([1, 2], [1], []);
 
-        $this->assertSame(['queue 1 20', 'queue 1 30'], $this->writes);
+        $this->assertSame(['queue 1 20', 'queue deleted 1 30'], $this->writes);
         $this->assertSame(
             ['checked' => 3, 'different' => 2, 'no_stored_hash' => 1, 'deleted' => 1] + self::COUNTS,
             $this->sorted($counts[1])
@@ -106,7 +118,10 @@ class CatalogCheckTest extends TestCase
             ['checked' => 2, 'different' => 2, 'no_stored_hash' => 1] + self::COUNTS,
             $this->sorted($counts[2])
         );
-        $this->assertSame(['20', '30', '10,20'], array_column($this->logged, 'product_ids'));
+        $this->assertSame(
+            [[1, 'different', '20'], [2, 'different', '10,20'], [1, 'deleted', '30']],
+            $this->reported
+        );
     }
 
     public function testAStoreWideChangeQueuesTheCatalogForcedAndADeletedProductOnlyIfThatWasNotSent(): void
@@ -116,7 +131,7 @@ class CatalogCheckTest extends TestCase
 
         $check->check([1], [1], [1]);
 
-        $this->assertSame(['queue 1 10,20 forced', 'queue 1 20', 'queue 1 31'], $this->writes);
+        $this->assertSame(['queue 1 10,20 forced', 'queue 1 20', 'save 1 product 30', 'queue deleted 1 31'], $this->writes);
     }
 
     public function testTheParentOfAChangedProductIsQueuedBeforeIt(): void
@@ -155,7 +170,7 @@ class CatalogCheckTest extends TestCase
         $check->check([1], [], []);
 
         $this->assertSame([], $this->writes);
-        $this->assertSame([['store_id' => 1, 'reason' => 'related', 'product_ids' => '20']], $this->logged);
+        $this->assertSame([[1, 'related', '20']], $this->reported);
     }
 
     public function testAProductsOwnOtherRowsQueueItAndAreSavedAfterwards(): void
@@ -211,24 +226,75 @@ class CatalogCheckTest extends TestCase
         $this->assertSame(['queue 1 20 forced', 'save 1 category 9'], $this->writes);
     }
 
-    public function testAGroupThatFailsIsCountedAndRenamesAreNotHandledButTheNextOneIsStillChecked(): void
+    /**
+     * The whole change was found again every night before, as long as one group failed.
+     */
+    public function testOnlyTheProductsOfAFailedGroupWaitForTheNextCheck(): void
     {
         $this->names['category'] = [3 => 'new name'];
         $this->storedNames['category'] = [3 => 'old name'];
+        $this->reader->method('productsUsing')->willReturnCallback(
+            static function (string $type, array $ids, array $productIds): array {
+                return empty($ids) ? [] : array_values(array_intersect([7, 1200], $productIds));
+            }
+        );
         $check = $this->check(range(1, 1500), [1 => []]);
-        $calls = 0;
-        $this->filter->method('filter')->willReturnCallback(static function () use (&$calls): array {
-            if (++$calls === 1) {
+        $fail = true;
+        $this->filter->method('filter')->willReturnCallback(function (array $ids) use (&$fail): array {
+            if ($fail && $ids[1][0] === 1) {
                 throw new \RuntimeException('deadlock');
             }
-            return [1 => ['changed' => [1500], 'hashes' => [1500 => 'a']]];
+            return [1 => $this->filtered([])];
         });
 
-        $counts = $check->check([1], [1], []);
+        $counts = $check->check([1], [1], [1]);
 
-        $this->assertSame(['queue 1 1500'], $this->writes);
         $this->assertSame(1000, $counts[1]['failed']);
         $this->assertSame(500, $counts[1]['checked']);
+        $this->assertSame(
+            ['queue 1 ' . implode(',', range(1001, 1500)) . ' forced', 'save 1 category 3'],
+            $this->writes
+        );
+
+        $fail = false;
+        $this->writes = [];
+        $this->names['category'] = $this->storedNames['category'] = [3 => 'new name'];
+        $check->check([1], [1], []);
+        $this->assertSame(['queue 1 ' . implode(',', range(1, 1000)) . ' forced'], $this->writes);
+
+        $this->writes = [];
+        $check->check([1], [1], []);
+        $this->assertSame([], $this->writes);
+    }
+
+    public function testARenameIsCaughtUpOnForTheProductsOfTheFailedGroupThatShowIt(): void
+    {
+        $this->names['category'] = [3 => 'new name'];
+        $this->storedNames['category'] = [3 => 'old name'];
+        $this->uses(['category' => [7]]);
+        $check = $this->check([7, 8], [1 => []]);
+        $this->filter->method('filter')->willReturnOnConsecutiveCalls(
+            $this->throwException(new \RuntimeException('deadlock')),
+            [1 => $this->filtered([])]
+        );
+        $check->check([1], [1], []);
+
+        $this->writes = [];
+        $this->storedNames['category'] = [3 => 'new name'];
+        $check->check([1], [1], []);
+
+        $this->assertSame(['queue 1 7 forced'], $this->writes);
+    }
+
+    public function testTheDatabaseGetsAPauseAfterEveryGroup(): void
+    {
+        $check = $this->check(range(1, 1500), [1 => []], 50);
+        $this->changed([]);
+        $start = microtime(true);
+
+        $check->check([1], [], []);
+
+        $this->assertGreaterThan(0.1, microtime(true) - $start);
     }
 
     public function testAnEmptyCatalogStopsTheCheck(): void
@@ -240,44 +306,132 @@ class CatalogCheckTest extends TestCase
         $check->check([1], [1], []);
     }
 
-    public function testHalfTheCatalogGoneIsNotTreatedAsDeleted(): void
+    public function testManyDeletionsAtOnceAreHeldAndTheRestIsStillSent(): void
     {
         $check = $this->check(range(1, 300), [1 => range(1, 600)]);
-        $this->filter->method('filter')->willReturn([1 => ['changed' => range(290, 600), 'hashes' => []]]);
+        $this->changed(range(290, 600));
 
         $counts = $check->check([1], [1], []);
 
-        $this->assertSame(['queue 1 ' . implode(',', range(290, 300))], $this->writes);
-        $this->assertSame(300, $counts[1]['deleted_refused']);
+        $this->assertSame(
+            ['queue 1 ' . implode(',', range(290, 300)), 'hold 1 ' . implode(',', range(301, 600))],
+            $this->writes
+        );
+        $this->assertSame(300, $counts[1]['deletions_held']);
         $this->assertSame(0, $counts[1]['deleted']);
         $this->assertSame(11, $counts[1]['different']);
     }
 
-    public function testMostNamesGoneStopsTheCheck(): void
+    /**
+     * BradSearch holds real-time deletions above 1% of the store and at least 100 as well.
+     */
+    public function testAHundredDeletionsAreSentAndOneMoreIsNot(): void
     {
-        $this->storedNames['option'] = array_fill(1, 150, 'a');
-        $this->names['option'] = array_fill(1, 49, 'a');
-        $check = $this->check([10], [1 => [10]]);
-        $this->filter->expects($this->never())->method('filter');
-
-        $this->expectExceptionMessage('Only 49 of 150 known option entries were read');
+        $check = $this->check([1], [1 => range(2, 101)]);
+        $this->changed(range(2, 101));
         $check->check([1], [1], []);
+        $this->assertSame(['queue deleted 1 ' . implode(',', range(2, 101))], $this->writes);
+
+        $this->writes = [];
+        $check = $this->check([1], [1 => range(2, 102)]);
+        $this->filter = $this->createMock(ChangeFilter::class);
+        $this->changed(range(2, 102));
+        $check = $this->check([1], [1 => range(2, 102)]);
+        $check->check([1], [1], []);
+        $this->assertSame(['hold 1 ' . implode(',', range(2, 102))], $this->writes);
     }
 
-    public function testEveryIdIsLoggedAtMost500PerLine(): void
+    public function testALaterDeletionIsSentWhileEarlierOnesAreHeld(): void
     {
-        $check = $this->check(range(1, 1200), [1 => []]);
-        $this->filter->method('filter')->willReturnCallback(static function (array $ids): array {
-            return [1 => ['changed' => $ids[1], 'hashes' => []]];
-        });
+        $this->deletions = array_fill_keys(range(301, 600), true);
+        $check = $this->check(range(1, 299), [1 => range(1, 600)]);
+        $this->changed(range(300, 600));
+
+        $counts = $check->check([1], [1], []);
+
+        $this->assertSame(['queue deleted 1 300'], $this->writes);
+        $this->assertSame(300, $counts[1]['deletions_held']);
+        $this->assertSame(1, $counts[1]['deleted']);
+    }
+
+    public function testAHeldDeletionOfAProductThatIsBackIsReleased(): void
+    {
+        $this->deletions = [10 => true, 30 => true, 31 => false];
+        $check = $this->check([10], [1 => [10, 30, 31]]);
+        $this->changed([30, 31]);
+
+        $check->check([1], [1], []);
+
+        $this->assertSame(['release 1 10'], $this->writes);
+    }
+
+    public function testInReportModeManyDeletionsAreHeldTooAndNoneIsQueued(): void
+    {
+        $check = $this->check([1], [1 => range(1, 150)]);
+        $this->changed(range(2, 150));
+
+        $counts = $check->check([1], [], []);
+
+        $this->assertSame(['hold 1 ' . implode(',', range(2, 150))], $this->writes);
+        $this->assertSame(149, $counts[1]['deletions_held']);
+    }
+
+    /**
+     * The gone ones are held; the renamed one among the rest, and every other type, still counts.
+     */
+    public function testMostNamesGoneHoldsOnlyThose(): void
+    {
+        $this->storedNames['option'] = array_fill(1, 150, 'a');
+        $this->names['option'] = [1 => 'b'] + array_fill(2, 48, 'a');
+        $this->names['category'] = [3 => 'new name'];
+        $this->uses(['option' => [10], 'category' => [20]]);
+        $check = $this->check([10, 20], [1 => []]);
+        $this->changed([]);
+
+        $counts = $check->check([1], [1], []);
+
+        $this->assertSame(
+            ['hold 1 option 101', 'queue 1 20,10 forced', 'save 1 category 3', 'save 1 option 1'],
+            $this->writes
+        );
+        $this->assertSame(101, $counts[1]['names_held']);
+    }
+
+    public function testHeldNamesWaitAndAcceptedOnesAreHandledAsDeleted(): void
+    {
+        $this->storedNames['option'] = [1 => 'held', 2 => 'accepted', 3 => 'a'];
+        $this->names['option'] = [3 => 'a'];
+        $this->uses(['option' => [10]]);
+        $check = $this->check([10], [1 => []]);
+        $this->changed([]);
+
+        $counts = $check->check([1], [1], []);
+
+        $this->assertSame(['queue 1 10 forced', 'save 1 option 2'], $this->writes);
+        $this->assertSame(1, $counts[1]['names_held']);
+    }
+
+    public function testRowsOfAProductWhoseDeletionWasSentAreRemoved(): void
+    {
+        $check = $this->check([10], [1 => [10, 30, 31]]);
+        // 30 is gone and that is stored, 31 is gone and was not sent yet.
+        $this->changed([31]);
+        $this->filter->expects($this->once())->method('drop')->with([30 => 'hash 30'], 1);
+
+        $check->check([1], [1], []);
+
+        $this->assertSame(['save 1 product 30', 'queue deleted 1 31'], $this->writes);
+    }
+
+    public function testInReportModeNoRowsAreRemoved(): void
+    {
+        $check = $this->check([10], [1 => [10, 30]]);
+        $this->changed([]);
+        $this->filter->expects($this->never())->method('drop');
 
         $check->check([1], [], []);
 
-        $lines = array_map(static function (array $line): array {
-            return explode(',', $line['product_ids']);
-        }, $this->logged);
-        $this->assertLessThanOrEqual(500, max(array_map('count', $lines)));
-        $this->assertEquals(range(1, 1200), array_merge(...$lines));
+        $this->assertSame([], $this->writes);
     }
 
     public function testBaselineStoresEverythingAndQueuesNothing(): void
@@ -287,7 +441,8 @@ class CatalogCheckTest extends TestCase
         $this->rows = [10 => 'url'];
         $check = $this->check([10, 20], [1 => [10]]);
         $this->changed([20]);
-        $this->filter->expects($this->once())->method('store')->with([20 => 'h'], 1);
+        $this->filter->method('claim')->with([20 => 'old'], 1)->willReturn('claim');
+        $this->filter->expects($this->once())->method('store')->with([20 => 'h'], 1, 'claim');
 
         $check->baseline([1]);
 
@@ -299,9 +454,21 @@ class CatalogCheckTest extends TestCase
      */
     private function changed(array $productIds): void
     {
-        $this->filter->method('filter')->willReturn([
-            1 => ['changed' => $productIds, 'hashes' => array_fill_keys($productIds, 'h')],
-        ]);
+        $this->filter->method('filter')->willReturn([1 => $this->filtered($productIds)]);
+    }
+
+    /**
+     * @param int[] $productIds
+     * @return array<string, array<int, int|string|null>>
+     */
+    private function filtered(array $productIds): array
+    {
+        return [
+            'changed' => $productIds,
+            'moved' => $productIds,
+            'hashes' => array_fill_keys($productIds, 'h'),
+            'stored' => array_fill_keys($productIds, 'old'),
+        ];
     }
 
     /**
@@ -329,7 +496,7 @@ class CatalogCheckTest extends TestCase
      * @param int[] $catalog
      * @param array<int, int[]> $stored store id => product ids
      */
-    private function check(array $catalog, array $stored): CatalogCheck
+    private function check(array $catalog, array $stored, int $pauseMilliseconds = 0): CatalogCheck
     {
         $connection = $this->createMock(AdapterInterface::class);
         $connection->method('select')->willReturnCallback(function (): Select {
@@ -352,34 +519,51 @@ class CatalogCheckTest extends TestCase
             });
             return $select;
         });
+        $after = static function (array $ids, Select $select): array {
+            $afterId = json_decode((string)$select, true)['after'];
+            return array_slice(array_filter($ids, static function (int $id) use ($afterId): bool {
+                return $id > $afterId;
+            }), 0, 1000);
+        };
         $connection->method('fetchCol')->willReturnCallback(
-            static function (Select $select) use ($catalog, $stored): array {
-                $query = json_decode((string)$select, true);
-                $ids = isset($query['store']) ? $stored[$query['store']] : $catalog;
-                return array_slice(array_filter($ids, static function (int $id) use ($query): bool {
-                    return $id > $query['after'];
-                }), 0, 1000);
+            static function (Select $select) use ($catalog, $after): array {
+                return $after($catalog, $select);
+            }
+        );
+        $connection->method('fetchPairs')->willReturnCallback(
+            static function (Select $select) use ($stored, $after): array {
+                $ids = $after($stored[json_decode((string)$select, true)['store']], $select);
+                return array_combine($ids, array_map(static function (int $id): string {
+                    return "hash $id";
+                }, $ids));
             }
         );
         $resource = $this->createMock(ResourceConnection::class);
         $resource->method('getConnection')->willReturn($connection);
         $resource->method('getTableName')->willReturnArgument(0);
         $queue = $this->createMock(CatalogCheckQueue::class);
-        $queue->method('add')->willReturnCallback(
-            function (int $storeId, array $productIds, bool $forced = false): void {
-                if (!empty($productIds)) {
-                    $this->writes[] = "queue $storeId " . implode(',', $productIds) . ($forced ? ' forced' : '');
+        $queue->method('deletions')->willReturnCallback(function (): array {
+            return $this->deletions;
+        });
+        foreach (['add' => 'queue', 'addDeleted' => 'queue deleted', 'hold' => 'hold', 'release' => 'release'] as $method => $word) {
+            $queue->method($method)->willReturnCallback(
+                function (int $storeId, array $ids, bool $forced = false) use ($word): void {
+                    if (!empty($ids)) {
+                        $this->writes[] = "$word $storeId " . implode(',', $ids) . ($forced ? ' forced' : '');
+                    }
                 }
-            }
-        );
+            );
+        }
 
         $relations = $this->createMock(ProductRelations::class);
         $relations->method('parentsOf')->willReturnCallback(function (array $ids): array {
             return array_intersect_key($this->parents, array_flip($ids));
         });
-        $logger = $this->createMock(LoggerInterface::class);
-        $logger->method('info')->willReturnCallback(function (string $message, array $context): void {
-            $this->logged[] = $context;
+        $report = $this->createMock(CatalogCheckReport::class);
+        $report->method('add')->willReturnCallback(function (int $storeId, string $reason, array $ids): void {
+            if (!empty($ids)) {
+                $this->reported[] = [$storeId, $reason, implode(',', $ids)];
+            }
         });
 
         return new CatalogCheck(
@@ -389,8 +573,10 @@ class CatalogCheckTest extends TestCase
             $relations,
             $this->reader,
             $this->fingerprints,
-            $logger,
-            0
+            new FailedRanges($this->flagManager()),
+            $report,
+            new NullLogger(),
+            $pauseMilliseconds
         );
     }
 }

@@ -110,9 +110,22 @@ class BradProductsResolveTest extends TestCase
         $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
         $this->priceCalculator->method('calculate')->willReturn(null);
         $this->collectionYields([$this->product(5), $this->product(9)]);
-        $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 0, 9);
+        $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 0, 9, true);
 
         $this->resolve(['pageSize' => 2, 'currentPage' => 0]);
+    }
+
+    /**
+     * brad-app asks for one product to learn how many there are. That is not a full sync.
+     */
+    public function testAPageOfOneProductIsNotAFullSync(): void
+    {
+        $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
+        $this->priceCalculator->method('calculate')->willReturn(null);
+        $this->collectionYields([$this->product(5)]);
+        $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 0, 5, false);
+
+        $this->resolve(['pageSize' => 1, 'currentPage' => 0]);
     }
 
     public function testALaterPageReadsThePreviousPagesLastProductInTheSameQuery(): void
@@ -321,6 +334,7 @@ class BradProductsResolveTest extends TestCase
         $this->assertCount(1, $result['items']);
         $this->assertSame(11, $result['items'][0]['entity_id']);
         $this->assertSame(1, $result['skipped_count']);
+        $this->assertSame([12], $result['skipped_ids']);
         $this->assertSame(2, $result['total_count'], 'the skipped product is still part of the total');
     }
 
@@ -334,6 +348,7 @@ class BradProductsResolveTest extends TestCase
 
         $this->assertCount(2, $result['items']);
         $this->assertSame(0, $result['skipped_count']);
+        $this->assertSame([], $result['skipped_ids']);
         $this->assertNull($result['items'][0]['calculated_price']);
     }
 

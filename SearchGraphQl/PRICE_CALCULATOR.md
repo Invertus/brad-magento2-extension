@@ -207,7 +207,13 @@ values for the store view; the check sends the whole store view when they change
 </type>
 ```
 
-Magento's tax and currency settings are covered already.
+Read each value at the scope your calculator reads it at. Magento's tax and currency settings are covered already:
+the tax rates a guest at the default address pays and the ones at the shipping origin. If your calculator asks for
+another rate, return that rate, per product tax class.
+
+Attributes your calculator reads from the default-scope product or from the website's default store view belong in a
+`ProductHashAttributeProviderInterface` (step 5): they are hashed at both. A new or removed provider needs
+`bin/magento bradsearch:catalog-check:baseline` and a full sync; until then the nightly check sends nothing.
 
 ### Enable, compile, verify
 

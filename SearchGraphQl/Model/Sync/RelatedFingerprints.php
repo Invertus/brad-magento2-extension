@@ -27,6 +27,13 @@ class RelatedFingerprints
     private const BATCH_SIZE = 1000;
 
     /**
+     * Stored instead of a hash for an entry that is gone: held back until someone accepts it, or accepted.
+     */
+    private const HELD = 'held';
+    private const ACCEPTED = 'accepted';
+    public const STATES = [self::HELD => 'held', self::ACCEPTED => 'accepted'];
+
+    /**
      * @var ResourceConnection
      */
     private ResourceConnection $resource;
@@ -113,6 +120,31 @@ class RelatedFingerprints
                 );
             }
         }
+    }
+
+    /**
+     * @param int $storeId
+     * @param string $type
+     * @param int[] $ids
+     * @return void
+     */
+    public function hold(int $storeId, string $type, array $ids): void
+    {
+        $this->save($storeId, $type, array_fill_keys($ids, self::HELD));
+    }
+
+    /**
+     * Let the next check treat the held entries as deleted
+     *
+     * @return int How many there were
+     */
+    public function accept(): int
+    {
+        return $this->resource->getConnection()->update(
+            $this->table(),
+            ['hash' => self::ACCEPTED],
+            ['hash = ?' => self::HELD]
+        );
     }
 
     /**

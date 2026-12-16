@@ -197,7 +197,7 @@ class SyncChangedProductsTest extends TestCase
     public function testSendsOnlyChangedProductsAndStoresTheirHashesAfterTheNotificationSucceeded(): void
     {
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12]])
-            ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11']]]);
+            ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->with([11], 1, self::CURRENT_VERSION, true)->willReturn(true);
         $this->changeFilter->expects($this->once())->method('store')->with([11 => 'h11'], 1);
 
@@ -208,7 +208,7 @@ class SyncChangedProductsTest extends TestCase
 
     public function testAFailedNotificationStoresNoHashAndKeepsTheCursor(): void
     {
-        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11']]]);
+        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11'], 'stored' => []]]);
         $this->notifier->method('notify')->willReturn(false);
         $this->changeFilter->expects($this->never())->method('store');
 
@@ -219,7 +219,7 @@ class SyncChangedProductsTest extends TestCase
 
     public function testNoChangedProductMovesTheCursorWithoutNotifying(): void
     {
-        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [], 'hashes' => []]]);
+        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [], 'hashes' => [], 'stored' => []]]);
         $this->notifier->expects($this->never())->method('notify');
         $this->changeFilter->expects($this->never())->method('store');
 
@@ -269,7 +269,7 @@ class SyncChangedProductsTest extends TestCase
         $this->marks[1] = [11 => 't11', 20 => 't20'];
         $this->changeFilter->expects($this->once())->method('filter')
             ->with([1 => [10, 11, 12, 20]], [1 => [11, 20]])
-            ->willReturn([1 => ['changed' => [11, 20], 'hashes' => [11 => 'h11', 20 => 'h20']]]);
+            ->willReturn([1 => ['changed' => [11, 20], 'hashes' => [11 => 'h11', 20 => 'h20'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->with([11, 20], 1, self::CURRENT_VERSION, true)
             ->willReturn(true);
         $this->resendProducts->expects($this->once())->method('clear')->with(1, ['t11', 't20']);
@@ -282,7 +282,7 @@ class SyncChangedProductsTest extends TestCase
     public function testAFailedNotificationKeepsTheMarks(): void
     {
         $this->marks[1] = [11 => 't11'];
-        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11']]]);
+        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11'], 'stored' => []]]);
         $this->notifier->method('notify')->willReturn(false);
         $this->resendProducts->expects($this->never())->method('clear');
 
@@ -297,7 +297,7 @@ class SyncChangedProductsTest extends TestCase
         $this->marks[1] = [11 => 't11'];
         $this->changelogReader->expects($this->never())->method('getChangedProductIds');
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [11]], [1 => [11]])
-            ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11']]]);
+            ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->willReturn(true);
         $this->resendProducts->expects($this->once())->method('clear')->with(1, ['t11']);
 
@@ -311,7 +311,7 @@ class SyncChangedProductsTest extends TestCase
         $this->marks[1] = [11 => 't11'];
         $this->notIndexed[IndexState::CATEGORIES] = [11];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 12]], [1 => []])
-            ->willReturn([1 => ['changed' => [10], 'hashes' => [10 => 'a']]]);
+            ->willReturn([1 => ['changed' => [10], 'hashes' => [10 => 'a'], 'stored' => []]]);
         $this->notifier->method('notify')->willReturn(true);
         $this->resendProducts->expects($this->never())->method('clear');
 
@@ -320,13 +320,26 @@ class SyncChangedProductsTest extends TestCase
         $this->assertSame([1 => [[10, 12], [11]]], $this->heldUpdates);
     }
 
+    public function testWithoutTheResendTableNoParentIsMarked(): void
+    {
+        $this->resendProducts = $this->createMock(ResendProducts::class);
+        $this->resendProducts->method('isAvailable')->willReturn(false);
+        $this->resendProducts->expects($this->never())->method('mark');
+        $this->parents = [11 => [72]];
+        $this->changeFilter->method('filter')
+            ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11'], 'stored' => []]]);
+        $this->notifier->expects($this->once())->method('notify')->willReturn(true);
+
+        $this->cron([1])->execute();
+    }
+
     public function testWithoutTheResendTableTheSyncWorksAsBefore(): void
     {
         $this->resendProducts = $this->createMock(ResendProducts::class);
         $this->resendProducts->method('isAvailable')->willReturn(false);
         $this->resendProducts->expects($this->never())->method('forStore');
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12]], [1 => []])
-            ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11']]]);
+            ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->willReturn(true);
 
         $this->cron([1])->execute();
@@ -338,8 +351,8 @@ class SyncChangedProductsTest extends TestCase
     {
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12], 2 => [10, 11, 12]])
             ->willReturn([
-                1 => ['changed' => [10], 'hashes' => [10 => 'a']],
-                2 => ['changed' => [12], 'hashes' => [12 => 'b']],
+                1 => ['changed' => [10], 'hashes' => [10 => 'a'], 'stored' => []],
+                2 => ['changed' => [12], 'hashes' => [12 => 'b'], 'stored' => []],
             ]);
         $sent = [];
         $this->notifier->method('notify')->willReturnCallback(function (array $ids, int $storeId) use (&$sent): bool {
@@ -361,7 +374,7 @@ class SyncChangedProductsTest extends TestCase
     {
         $this->notIndexed[IndexState::CATEGORIES] = [11];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 12]])
-            ->willReturn([1 => ['changed' => [10, 12], 'hashes' => [10 => 'a', 12 => 'c']]]);
+            ->willReturn([1 => ['changed' => [10, 12], 'hashes' => [10 => 'a', 12 => 'c'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->with([10, 12], 1, self::CURRENT_VERSION, true)
             ->willReturn(true);
         $this->changeFilter->expects($this->once())->method('store')->with([10 => 'a', 12 => 'c'], 1);
@@ -376,7 +389,7 @@ class SyncChangedProductsTest extends TestCase
     {
         $this->held[1] = [20 => false];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12, 20]])
-            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20']]]);
+            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->with([20], 1, self::CURRENT_VERSION, true)
             ->willReturn(true);
         $this->changeFilter->expects($this->once())->method('store')->with([20 => 'h20'], 1);
@@ -393,7 +406,7 @@ class SyncChangedProductsTest extends TestCase
         $this->held[1] = [20 => false];
         $this->changelogReader->expects($this->never())->method('getChangedProductIds');
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [20]])
-            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20']]]);
+            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->with([20])->willReturn(true);
 
         $this->cron([1])->execute();
@@ -407,7 +420,7 @@ class SyncChangedProductsTest extends TestCase
         $this->changelogIds = [];
         $this->held[1] = [20 => false];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [20]])
-            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20']]]);
+            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->with([20])->willReturn(true);
 
         $this->cron([1])->execute();
@@ -431,7 +444,7 @@ class SyncChangedProductsTest extends TestCase
     public function testAFailedNotificationLeavesTheHeldProductsAsTheyWere(): void
     {
         $this->notIndexed[IndexState::CATEGORIES] = [11];
-        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [10], 'hashes' => [10 => 'a']]]);
+        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [10], 'hashes' => [10 => 'a'], 'stored' => []]]);
         $this->notifier->method('notify')->willReturn(false);
         $this->heldProducts->expects($this->never())->method('update');
 
@@ -446,7 +459,7 @@ class SyncChangedProductsTest extends TestCase
         $indexState->method('notIndexed')->willThrowException(new \RuntimeException('no mview_state'));
         $this->indexState = $indexState;
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12]])
-            ->willReturn([1 => ['changed' => [10, 11, 12], 'hashes' => [10 => 'a', 11 => 'b', 12 => 'c']]]);
+            ->willReturn([1 => ['changed' => [10, 11, 12], 'hashes' => [10 => 'a', 11 => 'b', 12 => 'c'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->with([10, 11, 12])->willReturn(true);
 
         $this->cron([1])->execute();
@@ -461,7 +474,7 @@ class SyncChangedProductsTest extends TestCase
         $indexState->method('notIndexed')->willThrowException(new \RuntimeException('db gone'));
         $this->indexState = $indexState;
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12]])
-            ->willReturn([1 => ['changed' => [10], 'hashes' => [10 => 'a']]]);
+            ->willReturn([1 => ['changed' => [10], 'hashes' => [10 => 'a'], 'stored' => []]]);
         $this->notifier->method('notify')->willReturn(true);
 
         $this->cron([1])->execute();
@@ -475,7 +488,7 @@ class SyncChangedProductsTest extends TestCase
         $this->heldProducts->expects($this->never())->method('forStore');
         $this->heldProducts->expects($this->never())->method('update');
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12]])
-            ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11']]]);
+            ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->with([11])->willReturn(true);
 
         $this->cron([1])->execute();
@@ -490,7 +503,7 @@ class SyncChangedProductsTest extends TestCase
         $this->notIndexed[IndexState::CATEGORIES] = [11, 12];
         $this->overdue[1] = [11];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11]])
-            ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11']]]);
+            ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->with([11])->willReturn(true);
 
         $this->cron([1])->execute();
@@ -509,7 +522,7 @@ class SyncChangedProductsTest extends TestCase
         $this->held[1] = [11 => false];
         $this->notIndexed[IndexState::CATEGORIES] = [11];
         $this->overdue[1] = [11];
-        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [], 'hashes' => []]]);
+        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [], 'hashes' => [], 'stored' => []]]);
         $this->notifier->expects($this->never())->method('notify');
 
         $this->cron([1])->execute();
@@ -540,7 +553,7 @@ class SyncChangedProductsTest extends TestCase
         $this->notIndexed[IndexState::CATEGORIES] = [11];
         $this->overdue[1] = [11];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12]])
-            ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11']]]);
+            ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->with([11])->willReturn(true);
 
         $this->cron([1])->execute();
@@ -554,7 +567,7 @@ class SyncChangedProductsTest extends TestCase
         $this->lastVersion = self::CURRENT_VERSION;
         $this->held[1] = [20 => true];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [20]], [1 => []])
-            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20']]]);
+            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->with([20])->willReturn(true);
 
         $this->cron([1])->execute();
@@ -572,7 +585,7 @@ class SyncChangedProductsTest extends TestCase
         $this->marks[1] = [11 => 't11'];
         $this->notIndexed[IndexState::CATEGORIES] = [11];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [11]], [1 => [11]])
-            ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11']]]);
+            ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'h11'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->with([11])->willReturn(true);
         $this->resendProducts->expects($this->once())->method('clear')->with(1, ['t11']);
 
@@ -587,7 +600,7 @@ class SyncChangedProductsTest extends TestCase
         $this->ruleWebsites = [9];
         $this->notIndexed[IndexState::PRICE_RULES] = [11];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12], 9 => [10, 12]])
-            ->willReturn([1 => ['changed' => [], 'hashes' => []], 9 => ['changed' => [], 'hashes' => []]]);
+            ->willReturn([1 => ['changed' => [], 'hashes' => [], 'stored' => []], 9 => ['changed' => [], 'hashes' => [], 'stored' => []]]);
 
         $this->cron([1, 9])->execute();
 
@@ -600,7 +613,7 @@ class SyncChangedProductsTest extends TestCase
         $this->snapshotMissing();
         $this->notIndexed[IndexState::STOCK] = [11];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 12]])
-            ->willReturn([1 => ['changed' => [], 'hashes' => []]]);
+            ->willReturn([1 => ['changed' => [], 'hashes' => [], 'stored' => []]]);
 
         $this->cron([1])->execute();
 
@@ -610,7 +623,7 @@ class SyncChangedProductsTest extends TestCase
 
     public function testWithoutActivePriceRulesTheRuleIndexIsNotRead(): void
     {
-        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [], 'hashes' => []]]);
+        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [], 'hashes' => [], 'stored' => []]]);
 
         $this->cron([1])->execute();
 
@@ -622,7 +635,7 @@ class SyncChangedProductsTest extends TestCase
         // The compare finds the stock index's own writes, so waiting for it would only delay the flip.
         $this->notIndexed[IndexState::STOCK] = [11];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12]])
-            ->willReturn([1 => ['changed' => [], 'hashes' => []]]);
+            ->willReturn([1 => ['changed' => [], 'hashes' => [], 'stored' => []]]);
 
         $this->cron([1])->execute();
 
@@ -637,7 +650,7 @@ class SyncChangedProductsTest extends TestCase
         $this->snapshot->method('changes')->willThrowException(new \RuntimeException('db gone'));
         $this->notIndexed[IndexState::STOCK] = [11];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 12]])
-            ->willReturn([1 => ['changed' => [], 'hashes' => []]]);
+            ->willReturn([1 => ['changed' => [], 'hashes' => [], 'stored' => []]]);
 
         $this->cron([1])->execute();
 
@@ -653,7 +666,7 @@ class SyncChangedProductsTest extends TestCase
         $this->notIndexed[IndexState::CATEGORIES] = [20];
         $this->statusChanges = [['product_id' => 20, 'website_id' => 0, 'stock_status' => 0]];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [20]], [1 => []])
-            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20']]]);
+            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->with([20], 1, self::CURRENT_VERSION, true)
             ->willReturn(true);
 
@@ -677,7 +690,7 @@ class SyncChangedProductsTest extends TestCase
     {
         $this->stockIds = [20, 11];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12, 20]])
-            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20']]]);
+            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->with([20], 1, self::CURRENT_VERSION, true)
             ->willReturn(true);
 
@@ -693,7 +706,7 @@ class SyncChangedProductsTest extends TestCase
         $this->stockIds = [20];
         $this->changelogReader->expects($this->never())->method('getChangedProductIds');
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [20]])
-            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20']]]);
+            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20'], 'stored' => []]]);
         $this->notifier->method('notify')->willReturn(true);
 
         $this->cron([1])->execute();
@@ -709,7 +722,7 @@ class SyncChangedProductsTest extends TestCase
         $this->lastVersion = 0;
         $this->stockIds = [20];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [20]])
-            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20']]]);
+            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20'], 'stored' => []]]);
         $this->notifier->method('notify')->willReturn(true);
 
         $this->cron([1])->execute();
@@ -723,7 +736,7 @@ class SyncChangedProductsTest extends TestCase
         $this->stockIds = [20];
         $this->stockChangelogReader->expects($this->never())->method('getChangedProductIds');
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12]])
-            ->willReturn([1 => ['changed' => [], 'hashes' => []]]);
+            ->willReturn([1 => ['changed' => [], 'hashes' => [], 'stored' => []]]);
 
         $this->cron([1])->execute();
 
@@ -736,7 +749,7 @@ class SyncChangedProductsTest extends TestCase
         $this->lastStockVersion = null;
         $this->stockChangelogReader->expects($this->never())->method('getChangedProductIds');
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12]])
-            ->willReturn([1 => ['changed' => [], 'hashes' => []]]);
+            ->willReturn([1 => ['changed' => [], 'hashes' => [], 'stored' => []]]);
 
         $this->cron([1])->execute();
 
@@ -754,7 +767,7 @@ class SyncChangedProductsTest extends TestCase
         $this->stockChangelogReader->method('isChangelogAvailable')->willReturn(false);
         $this->stockChangelogReader->expects($this->never())->method('getChangedProductIds');
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12]])
-            ->willReturn([1 => ['changed' => [], 'hashes' => []]]);
+            ->willReturn([1 => ['changed' => [], 'hashes' => [], 'stored' => []]]);
 
         $this->cron([1])->execute();
 
@@ -768,7 +781,7 @@ class SyncChangedProductsTest extends TestCase
         $this->lastVersion = self::CURRENT_VERSION;
         $this->statusChanges = [['product_id' => 20, 'website_id' => 0, 'stock_status' => 1]];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [20]], [1 => []])
-            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20']]]);
+            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->with([20], 1, self::CURRENT_VERSION, true)
             ->willReturn(true);
 
@@ -783,7 +796,7 @@ class SyncChangedProductsTest extends TestCase
         $this->lastVersion = self::CURRENT_VERSION;
         $this->statusChanges = [['product_id' => 20, 'website_id' => 0, 'stock_status' => null]];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [20]], [1 => []])
-            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20']]]);
+            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20'], 'stored' => []]]);
         $this->notifier->method('notify')->willReturn(true);
 
         $this->cron([1])->execute();
@@ -799,8 +812,8 @@ class SyncChangedProductsTest extends TestCase
             ['product_id' => 21, 'website_id' => 0, 'stock_status' => 1],
         ];
         $this->changeFilter->method('filter')->willReturn([
-            1 => ['changed' => [], 'hashes' => []],
-            3 => ['changed' => [], 'hashes' => []],
+            1 => ['changed' => [], 'hashes' => [], 'stored' => []],
+            3 => ['changed' => [], 'hashes' => [], 'stored' => []],
         ]);
 
         $this->cron([1, 3])->execute();
@@ -812,7 +825,7 @@ class SyncChangedProductsTest extends TestCase
     {
         $this->lastVersion = self::CURRENT_VERSION;
         $this->statusChanges = [['product_id' => 20, 'website_id' => 0, 'stock_status' => 0]];
-        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20']]]);
+        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20'], 'stored' => []]]);
         $this->notifier->method('notify')->willReturn(false);
 
         $this->cron([1])->execute();
@@ -826,7 +839,7 @@ class SyncChangedProductsTest extends TestCase
         $this->snapshot->method('isAvailable')->willReturn(false);
         $this->snapshot->expects($this->never())->method('changes');
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12]])
-            ->willReturn([1 => ['changed' => [], 'hashes' => []]]);
+            ->willReturn([1 => ['changed' => [], 'hashes' => [], 'stored' => []]]);
 
         $this->cron([1])->execute();
 
@@ -840,7 +853,7 @@ class SyncChangedProductsTest extends TestCase
         // A status change is carried by the held table until it is sent; without it, it would be lost.
         $this->heldProducts = $this->heldProductsMock(false);
         $this->snapshot->expects($this->never())->method('changes');
-        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [], 'hashes' => []]]);
+        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [], 'hashes' => [], 'stored' => []]]);
 
         $this->cron([1])->execute();
     }
@@ -852,7 +865,7 @@ class SyncChangedProductsTest extends TestCase
         $this->snapshot->method('changes')->willThrowException(new \RuntimeException('db gone'));
         $this->snapshot->expects($this->never())->method('save');
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12]])
-            ->willReturn([1 => ['changed' => [], 'hashes' => []]]);
+            ->willReturn([1 => ['changed' => [], 'hashes' => [], 'stored' => []]]);
 
         $this->cron([1])->execute();
     }
@@ -868,7 +881,7 @@ class SyncChangedProductsTest extends TestCase
         $this->stockChangelogReader->method('getCurrentVersion')->willReturn(0);
         $this->statusChanges = [['product_id' => 20, 'website_id' => 0, 'stock_status' => 0]];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [20]])
-            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20']]]);
+            ->willReturn([1 => ['changed' => [20], 'hashes' => [20 => 'h20'], 'stored' => []]]);
         $this->notifier->method('notify')->willReturn(true);
 
         $this->cron([1])->execute();
@@ -896,7 +909,7 @@ class SyncChangedProductsTest extends TestCase
         $this->stockChangelogReader = $this->createMock(ChangelogReader::class);
         $this->stockChangelogReader->method('isChangelogAvailable')->willReturn(true);
         $this->stockChangelogReader->method('getCurrentVersion')->willReturn(0);
-        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [], 'hashes' => []]]);
+        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [], 'hashes' => [], 'stored' => []]]);
 
         $this->cron([1])->execute();
 
@@ -909,7 +922,7 @@ class SyncChangedProductsTest extends TestCase
         // The stock index sets a bundle out of stock when it indexes its part, with no row for the bundle.
         $this->parents = [11 => [72], 12 => [72, 73]];
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12, 72, 73]])
-            ->willReturn([1 => ['changed' => [72], 'hashes' => [72 => 'h72']]]);
+            ->willReturn([1 => ['changed' => [72], 'hashes' => [72 => 'h72'], 'stored' => []]]);
         $this->notifier->expects($this->once())->method('notify')->with([72], 1, self::CURRENT_VERSION, true)
             ->willReturn(true);
 
@@ -920,21 +933,57 @@ class SyncChangedProductsTest extends TestCase
     {
         $this->parents = [11 => [72], 12 => [73]];
         $this->changeFilter->method('filter')
-            ->willReturn([1 => ['changed' => [11, 12, 73], 'hashes' => [11 => 'a', 12 => 'b', 73 => 'c']]]);
+            ->willReturn([1 => ['changed' => [11, 12, 73], 'hashes' => [11 => 'a', 12 => 'b', 73 => 'c'], 'stored' => []]]);
         $marked = [];
         $this->resendProducts->method('mark')->willReturnCallback(
             static function (int $storeId, array $ids) use (&$marked): void {
                 $marked[$storeId] = array_values($ids);
             }
         );
+        // Compared after the run: the job catches what is thrown while it pushes, a failed assertion too.
+        $markedAtPush = null;
         $this->notifier->expects($this->once())->method('notify')->willReturnCallback(
-            function () use (&$marked): bool {
-                $this->assertSame([1 => [72]], $marked);
+            static function () use (&$marked, &$markedAtPush): bool {
+                $markedAtPush = $marked;
                 return true;
             }
         );
 
         $this->cron([1])->execute();
+
+        $this->assertSame([1 => [72]], $markedAtPush);
+    }
+
+    /**
+     * Both jobs send: what the other one sends or stores meanwhile must be seen, so the claim comes first.
+     */
+    public function testProductsAreClaimedBeforeThePushAndStoredWithThatClaim(): void
+    {
+        $this->changeFilter->method('filter')
+            ->willReturn([1 => ['changed' => [11], 'hashes' => [11 => 'new'], 'stored' => [11 => 'old']]]);
+        $steps = [];
+        $this->changeFilter->method('claim')->willReturnCallback(
+            static function (array $stored, int $storeId) use (&$steps): string {
+                $steps[] = ['claim', $stored, $storeId];
+                return 'the claim';
+            }
+        );
+        $this->notifier->method('notify')->willReturnCallback(static function () use (&$steps): bool {
+            $steps[] = ['push'];
+            return true;
+        });
+        $this->changeFilter->method('store')->willReturnCallback(
+            static function (array $hashes, int $storeId, string $claim) use (&$steps): void {
+                $steps[] = ['store', $hashes, $storeId, $claim];
+            }
+        );
+
+        $this->cron([1])->execute();
+
+        $this->assertSame(
+            [['claim', [11 => 'old'], 1], ['push'], ['store', [11 => 'new'], 1, 'the claim']],
+            $steps
+        );
     }
 
     public function testWithoutTheStockStatusTableAParentWaitsWhileAChildIsNotStockIndexed(): void
@@ -958,7 +1007,7 @@ class SyncChangedProductsTest extends TestCase
         $this->relations->method('parentsOf')->willThrowException(new \RuntimeException('db gone'));
         $this->relations->method('childrenOf')->willReturn([]);
         $this->changeFilter->expects($this->once())->method('filter')->with([1 => [10, 11, 12]])
-            ->willReturn([1 => ['changed' => [], 'hashes' => []]]);
+            ->willReturn([1 => ['changed' => [], 'hashes' => [], 'stored' => []]]);
 
         $this->cron([1])->execute();
 
@@ -983,8 +1032,8 @@ class SyncChangedProductsTest extends TestCase
             return $this->held[$storeId] ?? [];
         });
         $heldProducts->method('heldLongerThan')->willReturnCallback(function (int $storeId, int $minutes): array {
-            $this->assertSame(15, $minutes);
-            return $this->overdue[$storeId] ?? [];
+            // No assertion here: the job catches it.
+            return $minutes === 15 ? ($this->overdue[$storeId] ?? []) : [];
         });
         $heldProducts->method('update')->willReturnCallback(
             function (int $storeId, array $release, array $hold, array $sentAtLimit = []): void {

@@ -28,6 +28,8 @@ use Psr\Log\LoggerInterface;
  */
 class SyncChangedProducts
 {
+    private const NOTHING_CHANGED = ['changed' => [], 'moved' => [], 'hashes' => [], 'stored' => []];
+
     /**
      * @var ChangelogReader
      */
@@ -249,7 +251,7 @@ class SyncChangedProducts
                     $storeId,
                     $syncState,
                     $plans[$storeId],
-                    $filtered === null ? null : ($filtered[$storeId] ?? ['changed' => [], 'hashes' => []]),
+                    $filtered === null ? null : ($filtered[$storeId] ?? self::NOTHING_CHANGED),
                     $currentVersion
                 );
             } catch (\Exception $e) {
@@ -339,7 +341,7 @@ class SyncChangedProducts
      *
      * @param array<int, int[]> $productIdsByStore
      * @param array<int, int[]> $forcedByStore Products to send whatever their hash
-     * @return array<int, array{changed: int[], hashes: array<int, string>}>|null Null sends everything
+     * @return array<int, array{changed: int[], moved: int[], hashes: array<int, string>, stored: array<int, string|null>}>|null Null sends everything
      */
     private function filterChanges(array $productIdsByStore, array $forcedByStore): ?array
     {
@@ -707,7 +709,7 @@ class SyncChangedProducts
      * @param int $storeId
      * @param SyncState $syncState
      * @param array<string, mixed> $plan From plan()
-     * @param array{changed: int[], hashes: array<int, string>}|null $filtered Null sends every product to send
+     * @param array{changed: int[], moved: int[], hashes: array<int, string>, stored: array<int, string|null>}|null $filtered Null sends every product to send
      * @param int $currentVersion
      * @return void
      */
@@ -725,8 +727,10 @@ class SyncChangedProducts
             return;
         }
 
+        $claim = '';
         if ($filtered !== null) {
             $this->markParents($storeId, $productIds);
+            $claim = $this->changeFilter->claim($filtered['stored'], $storeId);
         }
 
         // Send webhook notification
@@ -735,7 +739,7 @@ class SyncChangedProducts
         if ($success) {
             // A stored hash means BradSearch was told, so it is written only after the 2xx.
             if ($filtered !== null) {
-                $this->changeFilter->store($filtered['hashes'], $storeId);
+                $this->changeFilter->store($filtered['hashes'], $storeId, $claim);
             } else {
                 // Sent without the filter: BradSearch now holds what it fetches, not what the stored hash
                 // says, so a later change back to the stored state must not be dropped.

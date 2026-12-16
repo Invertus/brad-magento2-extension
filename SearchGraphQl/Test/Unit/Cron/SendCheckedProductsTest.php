@@ -11,16 +11,21 @@ use BradSearch\SearchGraphQl\Model\Sync\CatalogCheckQueue;
 use BradSearch\SearchGraphQl\Model\Sync\CatalogCheckStores;
 use BradSearch\SearchGraphQl\Model\Sync\ChangeFilter;
 use BradSearch\SearchGraphQl\Model\Sync\FetchGate;
+use BradSearch\SearchGraphQl\Model\Sync\ProductRelations;
+use BradSearch\SearchGraphQl\Model\Sync\SendOrder;
 use BradSearch\SearchGraphQl\Model\Sync\WebhookNotifier;
+use BradSearch\SearchGraphQl\Test\Unit\Model\Sync\InMemoryFlags;
 use Magento\Framework\Lock\LockManagerInterface;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 
+/**
+ * With the real gate and order: what they decide together is what the job does.
+ */
 class SendCheckedProductsTest extends TestCase
 {
-    /** @var CatalogCheckQueue&MockObject */
-    private $queue;
+    use InMemoryFlags;
 
     /** @var ChangeFilter&MockObject */
     private $filter;
@@ -28,103 +33,235 @@ class SendCheckedProductsTest extends TestCase
     /** @var WebhookNotifier&MockObject */
     private $notifier;
 
-    /** @var FetchGate&MockObject */
-    private $gate;
+    /** @var LockManagerInterface&MockObject */
+    private $lock;
 
-    private bool $locked = false;
+    private FetchGate $gate;
+
+    /** @var array<int, array<int, array{forced: bool, token: string}>> store id => product id => its mark */
+    private array $queued = [];
+
+    /** @var array<int, int[]> child id => parent ids */
+    private array $parents = [];
+
+    /** @var array<int, int[]> store id => changed ids whose hash is the stored one all the same */
+    private array $unmoved = [];
+
+    /** @var string[] Every step in order */
+    private array $steps = [];
+
+    /** @var callable(int): bool What BradSearch answers, by store id */
+    private $answer;
+
+    private bool $refused = false;
+
+    private bool $read = true;
 
     protected function setUp(): void
     {
-        $this->queue = $this->createMock(CatalogCheckQueue::class);
+        $this->gate = new FetchGate($this->flagManager());
+        $this->answer = static function (): bool {
+            return true;
+        };
         $this->filter = $this->createMock(ChangeFilter::class);
+        $this->filter->method('claim')->willReturnCallback(function (array $stored, int $storeId): string {
+            $this->steps[] = "claim $storeId " . implode(',', array_keys($stored));
+            return "claim of $storeId";
+        });
+        $this->filter->method('store')->willReturnCallback(
+            function (array $hashes, int $storeId, string $claim): void {
+                $this->assertSame("claim of $storeId", $claim);
+                $this->steps[] = "store $storeId " . implode(',', array_keys($hashes));
+            }
+        );
         $this->notifier = $this->createMock(WebhookNotifier::class);
         // Store views 1 and 2 are one store in BradSearch, 3 is another.
         $this->notifier->method('destination')->willReturnCallback(static function (int $storeId): string {
             return $storeId === 3 ? 'b' : 'a';
         });
-        $this->gate = $this->createMock(FetchGate::class);
+        $this->notifier->method('notify')->willReturnCallback(function (array $ids, int $storeId, int $version, bool $changesOnly): bool {
+            $this->assertTrue($changesOnly, 'or BradSearch drops ids it was sent a minute ago');
+            $this->assertFalse($this->gate->isOpen(time()), 'BradSearch can start reading before the push returns');
+            $this->steps[] = "push $storeId " . implode(',', $ids);
+            if ($this->read) {
+                $this->gate->noteRead($storeId, $ids, time());
+            }
+            return ($this->answer)($storeId);
+        });
+        $this->notifier->method('wasRefused')->willReturnCallback(function (): bool {
+            return $this->refused;
+        });
+        $this->lock = $this->createMock(LockManagerInterface::class);
     }
 
     public function testStoreViewsOfOneDestinationAreSentOnceAndStoredForEach(): void
     {
-        $this->gate->method('isOpen')->willReturn(true);
-        $this->queue->method('firstStore')->willReturnOnConsecutiveCalls(1, null);
-        $this->queue->expects($this->once())->method('next')->with(1, [1, 2], 100)
-            ->willReturn([1 => [10 => $this->mark('t1'), 11 => $this->mark('t2', true)], 2 => [10 => $this->mark('t3')]]);
+        $this->queued = [1 => [10 => $this->mark('t1'), 11 => $this->mark('t2', true)], 2 => [10 => $this->mark('t3')]];
         $this->filter->expects($this->once())->method('filter')
             ->with([1 => [10, 11], 2 => [10]], [1 => [11], 2 => []])
-            ->willReturn([
-                1 => ['changed' => [11], 'hashes' => [11 => 'x']],
-                2 => ['changed' => [10], 'hashes' => [10 => 'y']],
-            ]);
-        $this->gate->expects($this->once())->method('close')->with([11, 10]);
-        $this->notifier->expects($this->once())->method('notify')->with([11, 10], 1, 0, true)->willReturn(true);
-        $stored = [];
-        $this->filter->method('store')->willReturnCallback(static function (array $hashes, int $id) use (&$stored): void {
-            $stored[$id] = $hashes;
-        });
-        $this->queue->expects($this->once())->method('remove')->with([1, 2], [10, 11], ['t1', 't2', 't3']);
+            ->willReturn([1 => $this->changed([11]), 2 => $this->changed([10])]);
 
         $this->send();
 
-        $this->assertSame([1 => [11 => 'x'], 2 => [10 => 'y']], $stored);
+        $this->assertSame(
+            ['claim 1 11', 'claim 2 10', 'push 1 11,10', 'store 1 11', 'store 2 10'],
+            $this->steps
+        );
+        $this->assertSame([], $this->queued);
+    }
+
+    public function testTheParentOfAProductWhoseHashMovedIsQueuedBeforeTheProductIsClaimed(): void
+    {
+        $this->queued = [3 => [10 => $this->mark('t'), 11 => $this->mark('t'), 12 => $this->mark('t', true)]];
+        $this->parents = [10 => [90, 11], 12 => [91]];
+        $this->unmoved = [3 => [12]];
+        $this->everythingIsChanged();
+        $this->answer = static function (): bool {
+            return false;
+        };
+
+        $this->send();
+
+        $this->assertSame(['queue 3 90 forced', 'claim 3 10,11,12', 'push 3 10,11,12'], $this->steps);
+        $this->assertArrayHasKey(90, $this->queued[3]);
+        $this->assertArrayNotHasKey(91, $this->queued[3]);
     }
 
     public function testNothingIsSentWhileBradSearchReadsTheLastBatch(): void
     {
-        $this->gate->method('isOpen')->willReturn(false);
-        $this->queue->method('firstStore')->willReturn(1);
-        $this->queue->expects($this->never())->method('next');
-        $this->notifier->expects($this->never())->method('notify');
+        $this->gate->close([1], time());
+        $this->queued = [3 => [10 => $this->mark('t')]];
 
         $this->send();
+
+        $this->assertSame([], $this->steps);
+        $this->assertNotSame([], $this->queued);
+    }
+
+    public function testNothingIsSentWhileAFullSyncRuns(): void
+    {
+        $this->gate->noteFullSyncPage(time());
+        $this->queued = [3 => [10 => $this->mark('t')]];
+
+        $this->send();
+
+        $this->assertSame([], $this->steps);
+        $this->assertNotSame([], $this->queued);
     }
 
     public function testProductsRealTimeSyncHasSentSinceAreDroppedWithoutAPush(): void
     {
-        $this->gate->method('isOpen')->willReturn(true);
-        $this->queue->method('firstStore')->willReturnOnConsecutiveCalls(3, null);
-        $this->queue->method('next')->willReturn([3 => [10 => $this->mark('t')]]);
-        $this->filter->method('filter')->willReturn([3 => ['changed' => [], 'hashes' => []]]);
-        $this->gate->expects($this->never())->method('close');
-        $this->notifier->expects($this->never())->method('notify');
-        $this->queue->expects($this->once())->method('remove')->with([3], [10], ['t']);
+        $this->queued = [3 => [10 => $this->mark('t')]];
+        $this->filter->method('filter')->willReturn([3 => $this->changed([])]);
 
-        $this->send(5);
+        $this->send();
+
+        $this->assertSame([], $this->steps);
+        $this->assertSame([], $this->queued);
+        $this->assertTrue($this->gate->isOpen(time()));
     }
 
     public function testAFailedPushKeepsTheProductsAndStoresNoHash(): void
     {
-        $this->gate->method('isOpen')->willReturn(true);
-        $this->queue->method('firstStore')->willReturn(3);
-        $this->queue->method('next')->willReturn([3 => [10 => $this->mark('t')]]);
-        $this->filter->method('filter')->willReturn([3 => ['changed' => [10], 'hashes' => [10 => 'x']]]);
-        $this->notifier->expects($this->once())->method('notify')->willReturn(false);
-        $this->gate->expects($this->once())->method('close');
-        $this->filter->expects($this->never())->method('store');
-        $this->queue->expects($this->never())->method('remove');
+        $this->queued = [3 => [10 => $this->mark('t')]];
+        $this->everythingIsChanged();
+        $this->read = false;
+        $this->answer = static function (): bool {
+            return false;
+        };
 
         $this->send(5);
+
+        $this->assertSame(['claim 3 10', 'push 3 10'], $this->steps);
+        $this->assertNotSame([], $this->queued);
+        // It may have timed out with BradSearch reading all the same.
+        $this->assertFalse($this->gate->isOpen(time()));
     }
 
-    public function testABatchThatCannotBeComparedStaysQueued(): void
+    public function testARefusedPushLeavesTheGateOpenAndTheNextStoreGoesOn(): void
     {
-        $this->gate->method('isOpen')->willReturn(true);
-        $this->queue->method('firstStore')->willReturn(3);
-        $this->queue->method('next')->willReturn([3 => [10 => $this->mark('t')]]);
-        $this->filter->method('filter')->willThrowException(new \RuntimeException('deadlock'));
-        $this->notifier->expects($this->never())->method('notify');
-        $this->queue->expects($this->never())->method('remove');
+        $this->queued = [1 => [10 => $this->mark('t')], 3 => [10 => $this->mark('t')]];
+        $this->everythingIsChanged();
+        $this->read = false;
+        $this->refused = true;
+        $this->answer = static function (int $storeId): bool {
+            return $storeId === 3;
+        };
 
         $this->send(5);
+
+        $this->assertSame(['claim 1 10', 'push 1 10', 'claim 3 10', 'push 3 10', 'store 3 10'], $this->steps);
+        $this->assertSame([1], array_keys($this->queued));
+    }
+
+    public function testABatchThatCannotBeComparedStaysQueuedAndTheNextStoreGoesOn(): void
+    {
+        $this->queued = [1 => [10 => $this->mark('t')], 3 => [10 => $this->mark('t')]];
+        // Twice: the failed one waits for its retry.
+        $this->filter->expects($this->exactly(2))->method('filter')->willReturnCallback(function (array $ids): array {
+            if (isset($ids[1])) {
+                throw new \RuntimeException('deadlock');
+            }
+            return array_map([$this, 'changed'], $ids);
+        });
+
+        $this->send(5);
+
+        $this->assertSame(['claim 3 10', 'push 3 10', 'store 3 10'], $this->steps);
+        $this->assertSame([1], array_keys($this->queued));
+    }
+
+    /**
+     * The next minute's run takes over; one that went on for long would hide a killed process for as long.
+     */
+    public function testARunEndsWithinItsMinute(): void
+    {
+        $seconds = (new \ReflectionClass(SendCheckedProducts::class))->getConstant('RUN_SECONDS');
+
+        $this->assertLessThan(60, $seconds);
+    }
+
+    public function testTheLockIsReleased(): void
+    {
+        $this->lock->expects($this->once())->method('unlock');
+
+        $this->send();
     }
 
     public function testOnlyOneRunSendsAtATime(): void
     {
-        $this->locked = true;
-        $this->queue->expects($this->never())->method('firstStore');
+        $this->queued = [3 => [10 => $this->mark('t')]];
+        $this->lock->expects($this->never())->method('unlock');
 
-        $this->send(5);
+        $this->send(5, false);
+
+        $this->assertSame([], $this->steps);
+    }
+
+    private function everythingIsChanged(): void
+    {
+        $this->filter->method('filter')->willReturnCallback(function (array $ids): array {
+            $result = [];
+            foreach ($ids as $storeId => $productIds) {
+                $result[$storeId] = $this->changed($productIds);
+                $result[$storeId]['moved'] = array_values(array_diff($productIds, $this->unmoved[$storeId] ?? []));
+            }
+            return $result;
+        });
+    }
+
+    /**
+     * @param int[] $ids
+     * @return array<string, array<int, int|string|null>>
+     */
+    private function changed(array $ids): array
+    {
+        return [
+            'changed' => $ids,
+            'moved' => $ids,
+            'hashes' => array_fill_keys($ids, 'new'),
+            'stored' => array_fill_keys($ids, 'old'),
+        ];
     }
 
     /**
@@ -135,21 +272,57 @@ class SendCheckedProductsTest extends TestCase
         return ['forced' => $forced, 'token' => $token];
     }
 
-    private function send(int $runSeconds = 0): void
+    private function queue(): CatalogCheckQueue
+    {
+        $queue = $this->createMock(CatalogCheckQueue::class);
+        $queue->method('waiting')->willReturnCallback(function (array $storeIds): array {
+            return array_values(array_intersect($storeIds, array_keys(array_filter($this->queued))));
+        });
+        $queue->method('next')->willReturnCallback(
+            function (int $storeId, int $afterId, array $storeIds, int $limit): array {
+                $this->assertSame(100, $limit);
+                return array_intersect_key($this->queued, array_flip($storeIds));
+            }
+        );
+        $queue->method('add')->willReturnCallback(function (int $storeId, array $ids, bool $forced): void {
+            foreach ($ids as $id) {
+                $this->steps[] = "queue $storeId $id" . ($forced ? ' forced' : '');
+                $this->queued[$storeId][$id] = $this->mark('new', $forced);
+            }
+        });
+        $queue->method('remove')->willReturnCallback(function (array $storeIds, array $ids, array $tokens): void {
+            foreach ($storeIds as $storeId) {
+                foreach ($ids as $id) {
+                    if (in_array($this->queued[$storeId][$id]['token'] ?? null, $tokens, true)) {
+                        unset($this->queued[$storeId][$id]);
+                    }
+                }
+            }
+            $this->queued = array_filter($this->queued);
+        });
+
+        return $queue;
+    }
+
+    private function send(int $runSeconds = 0, bool $locked = true): void
     {
         $stores = $this->createMock(CatalogCheckStores::class);
-        $stores->method('inMode')->with('send')->willReturn([1, 2, 3]);
-
-        $lock = $this->createMock(LockManagerInterface::class);
-        $lock->method('lock')->willReturn(!$this->locked);
+        $stores->method('sending')->willReturn([1, 2, 3]);
+        $this->lock->method('lock')->willReturn($locked);
+        $relations = $this->createMock(ProductRelations::class);
+        $relations->method('parentsOf')->willReturnCallback(function (array $ids): array {
+            return array_intersect_key($this->parents, array_flip($ids));
+        });
 
         (new SendCheckedProducts(
             $stores,
-            $this->queue,
+            $this->queue(),
             $this->filter,
+            $relations,
             $this->notifier,
             $this->gate,
-            $lock,
+            new SendOrder($this->flagManager()),
+            $this->lock,
             new NullLogger(),
             $runSeconds
         ))->execute();

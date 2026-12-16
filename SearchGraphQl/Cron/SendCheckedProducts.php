@@ -6,11 +6,12 @@ declare(strict_types=1);
 
 namespace BradSearch\SearchGraphQl\Cron;
 
-use BradSearch\SearchGraphQl\Model\Config\Source\CatalogCheckMode;
 use BradSearch\SearchGraphQl\Model\Sync\CatalogCheckQueue;
 use BradSearch\SearchGraphQl\Model\Sync\CatalogCheckStores;
 use BradSearch\SearchGraphQl\Model\Sync\ChangeFilter;
 use BradSearch\SearchGraphQl\Model\Sync\FetchGate;
+use BradSearch\SearchGraphQl\Model\Sync\ProductRelations;
+use BradSearch\SearchGraphQl\Model\Sync\SendOrder;
 use BradSearch\SearchGraphQl\Model\Sync\WebhookNotifier;
 use Magento\Framework\Lock\LockManagerInterface;
 use Psr\Log\LoggerInterface;
@@ -46,6 +47,11 @@ class SendCheckedProducts
     private ChangeFilter $changeFilter;
 
     /**
+     * @var ProductRelations
+     */
+    private ProductRelations $productRelations;
+
+    /**
      * @var WebhookNotifier
      */
     private WebhookNotifier $webhookNotifier;
@@ -54,6 +60,11 @@ class SendCheckedProducts
      * @var FetchGate
      */
     private FetchGate $gate;
+
+    /**
+     * @var SendOrder
+     */
+    private SendOrder $order;
 
     /**
      * @var LockManagerInterface
@@ -74,8 +85,10 @@ class SendCheckedProducts
      * @param CatalogCheckStores $stores
      * @param CatalogCheckQueue $queue
      * @param ChangeFilter $changeFilter
+     * @param ProductRelations $productRelations
      * @param WebhookNotifier $webhookNotifier
      * @param FetchGate $gate
+     * @param SendOrder $order
      * @param LockManagerInterface $lockManager
      * @param LoggerInterface $logger
      * @param int $runSeconds
@@ -84,8 +97,10 @@ class SendCheckedProducts
         CatalogCheckStores $stores,
         CatalogCheckQueue $queue,
         ChangeFilter $changeFilter,
+        ProductRelations $productRelations,
         WebhookNotifier $webhookNotifier,
         FetchGate $gate,
+        SendOrder $order,
         LockManagerInterface $lockManager,
         LoggerInterface $logger,
         int $runSeconds = self::RUN_SECONDS
@@ -93,8 +108,10 @@ class SendCheckedProducts
         $this->stores = $stores;
         $this->queue = $queue;
         $this->changeFilter = $changeFilter;
+        $this->productRelations = $productRelations;
         $this->webhookNotifier = $webhookNotifier;
         $this->gate = $gate;
+        $this->order = $order;
         $this->lockManager = $lockManager;
         $this->logger = $logger;
         $this->runSeconds = $runSeconds;
@@ -110,16 +127,21 @@ class SendCheckedProducts
         }
 
         try {
-            $storeIds = $this->stores->inMode(CatalogCheckMode::SEND);
+            $storeIds = $this->stores->sending();
+            $destinations = [];
+            foreach ($storeIds as $storeId) {
+                $destinations[$storeId] = $this->webhookNotifier->destination($storeId);
+            }
             $end = time() + $this->runSeconds;
-            while (($storeId = $this->queue->firstStore($storeIds)) !== null) {
+            while (($storeId = $this->nextStore($destinations)) !== null) {
                 while (!$this->gate->isOpen(time())) {
                     if (time() >= $end) {
                         return;
                     }
                     sleep(1);
                 }
-                if (!$this->sendNext($storeId, $storeIds) || time() >= $end) {
+                $this->sendNext($storeId, $destinations);
+                if (time() >= $end) {
                     return;
                 }
             }
@@ -131,23 +153,58 @@ class SendCheckedProducts
     }
 
     /**
-     * @param int $storeId
-     * @param int[] $storeIds
-     * @return bool False when the push failed
+     * @param array<int, string> $destinations store id => destination
+     * @return int|null
      */
-    private function sendNext(int $storeId, array $storeIds): bool
+    private function nextStore(array $destinations): ?int
+    {
+        $waiting = array_flip($this->queue->waiting(array_keys($destinations)));
+
+        return $this->order->next(array_intersect_key($destinations, $waiting), time());
+    }
+
+    /**
+     * One store's failure must not stop the others, so it is noted and its products stay queued
+     *
+     * @param int $storeId
+     * @param array<int, string> $destinations store id => destination
+     * @return void
+     */
+    private function sendNext(int $storeId, array $destinations): void
     {
         // Store views with one webhook and token are one store in BradSearch: a push from any of them makes
         // it read every language, so the batch goes once for all of them.
-        $destination = $this->webhookNotifier->destination($storeId);
-        $storeIds = array_values(array_filter($storeIds, function (int $id) use ($destination): bool {
-            return $this->webhookNotifier->destination($id) === $destination;
-        }));
-        $next = $this->queue->next($storeId, $storeIds, self::BATCH_SIZE);
-        $tokens = array_values(array_unique(array_merge([], ...array_map(static function (array $marks): array {
-            return array_column($marks, 'token');
-        }, array_values($next)))));
+        $destination = $destinations[$storeId];
+        $storeIds = array_keys($destinations, $destination, true);
+        try {
+            $next = $this->queue->next($storeId, $this->order->after($storeId), $storeIds, self::BATCH_SIZE);
+            if (empty($next[$storeId])) {
+                return;
+            }
+            $this->order->taken($storeId, max(array_keys($next[$storeId])));
+            $sent = $this->send($storeId, $next);
+        } catch (\Throwable $e) {
+            $this->logger->error('BradSearch Catalog check: A batch could not be sent, will retry', [
+                'store_id' => $storeId,
+                'error' => $e->getMessage()
+            ]);
+            $sent = false;
+        }
 
+        if ($sent) {
+            $this->order->succeeded($destination);
+        } else {
+            $this->order->failed($destination, time());
+        }
+    }
+
+    /**
+     * @param int $storeId
+     * @param array<int, array<int, array{forced: bool, token: string}>> $next From the queue
+     * @return bool False when the push failed
+     */
+    private function send(int $storeId, array $next): bool
+    {
         // Hashed again: real-time sync may have sent some of them since the check.
         $filtered = $this->changeFilter->filter(
             array_map('array_keys', $next),
@@ -160,17 +217,49 @@ class SendCheckedProducts
 
         $productIds = array_values(array_unique(array_merge([], ...array_column($filtered, 'changed'))));
         if (!empty($productIds)) {
+            $claims = [];
+            foreach ($filtered as $id => $result) {
+                // Before the claim: once a child's new hash can be stored nothing else tells its parent changed.
+                $this->queueParents($id, $result['moved'], $productIds);
+                $claims[$id] = $this->changeFilter->claim($result['stored'], $id);
+            }
             $this->gate->close($productIds, time());
             if (!$this->webhookNotifier->notify($productIds, $storeId, 0, true)) {
-                // The gate stays closed: after a timeout BradSearch may be reading the batch all the same.
+                // After a timeout BradSearch may be reading the batch all the same, so the gate stays closed then.
+                if ($this->webhookNotifier->wasRefused()) {
+                    $this->gate->reopen();
+                }
                 return false;
             }
             foreach ($filtered as $id => $result) {
-                $this->changeFilter->store($result['hashes'], $id);
+                $this->changeFilter->store($result['hashes'], $id, $claims[$id]);
             }
         }
-        $this->queue->remove($storeIds, array_keys($next[$storeId]), $tokens);
+        $this->queue->remove(
+            array_keys($next),
+            array_values(array_unique(array_merge([], ...array_map('array_keys', array_values($next))))),
+            array_values(array_unique(array_merge([], ...array_map(static function (array $marks): array {
+                return array_column($marks, 'token');
+            }, array_values($next)))))
+        );
 
         return true;
+    }
+
+    /**
+     * A bundle's, grouped or configurable product's price comes from its children, but its hash holds only
+     * their ids. Real-time sync marks the parents when it sends a child; a child that changed after the check
+     * queued it and is sent from here is never seen changed by real-time sync. Queued, not marked to resend:
+     * here they wait their turn.
+     *
+     * @param int $storeId
+     * @param int[] $moved Products whose hash moved
+     * @param int[] $productIds The whole batch
+     * @return void
+     */
+    private function queueParents(int $storeId, array $moved, array $productIds): void
+    {
+        $parents = array_merge([], ...array_values($this->productRelations->parentsOf($moved)));
+        $this->queue->add($storeId, array_values(array_unique(array_diff($parents, $productIds))), true);
     }
 }

@@ -17,7 +17,8 @@ use Psr\Log\LoggerInterface;
  * Reads tables only, 1,000 products at a time with a pause in between. No product is loaded.
  *
  * A change is queued before anything records it as handled, so a run that stops half-way only makes the next
- * one queue some products again.
+ * one queue some products again. What cannot be trusted or read is set aside on its own (held deletions,
+ * failed ranges), and the rest of the catalog is still checked.
  */
 class CatalogCheck
 {
@@ -26,20 +27,21 @@ class CatalogCheck
     private const GROUP_SIZE = 1000;
 
     /**
-     * Product ids per log line
+     * More products gone since the last check than this share of the catalog (and than the minimum) is taken for
+     * a broken read or a half-finished import, not for deletions. The same limit as BradSearch's own for
+     * real-time deletions in 24 hours.
      */
-    private const LOG_IDS = 500;
+    private const MAX_DELETED_SHARE = 0.01;
+    private const MAX_DELETED_MINIMUM = 100;
 
     /**
-     * More products gone at once than this share of the catalog (and than the minimum) is taken for a broken
-     * read or a half-finished import, not for deletions.
+     * Categories, options and attributes: most of them gone at once
      */
-    private const MAX_DELETED_SHARE = 0.05;
-    private const MAX_DELETED_MINIMUM = 100;
+    private const MAX_NAMES_GONE_SHARE = 0.5;
 
     private const COUNTS = [
         'checked' => 0, 'different' => 0, 'no_stored_hash' => 0, 'related' => 0, 'deleted' => 0,
-        'deleted_refused' => 0, 'failed' => 0,
+        'deletions_held' => 0, 'names_held' => 0, 'failed' => 0,
     ];
 
     /**
@@ -73,6 +75,16 @@ class CatalogCheck
     private RelatedFingerprints $fingerprints;
 
     /**
+     * @var FailedRanges
+     */
+    private FailedRanges $failedRanges;
+
+    /**
+     * @var CatalogCheckReport
+     */
+    private CatalogCheckReport $report;
+
+    /**
      * @var LoggerInterface
      */
     private LoggerInterface $logger;
@@ -83,9 +95,9 @@ class CatalogCheck
     private int $pauseMilliseconds;
 
     /**
-     * @var array<int, array<string, int[]>> store id => reason => product ids not logged yet
+     * @var array<int, int> First id => last id of each run of groups the last walk could not check
      */
-    private array $toLog = [];
+    private array $failed = [];
 
     /**
      * @param ResourceConnection $resource
@@ -94,6 +106,8 @@ class CatalogCheck
      * @param ProductRelations $productRelations
      * @param RelatedDataReader $relatedData
      * @param RelatedFingerprints $fingerprints
+     * @param FailedRanges $failedRanges
+     * @param CatalogCheckReport $report
      * @param LoggerInterface $logger
      * @param int $pauseMilliseconds Between two groups of products
      */
@@ -104,6 +118,8 @@ class CatalogCheck
         ProductRelations $productRelations,
         RelatedDataReader $relatedData,
         RelatedFingerprints $fingerprints,
+        FailedRanges $failedRanges,
+        CatalogCheckReport $report,
         LoggerInterface $logger,
         int $pauseMilliseconds = 500
     ) {
@@ -113,12 +129,14 @@ class CatalogCheck
         $this->productRelations = $productRelations;
         $this->relatedData = $relatedData;
         $this->fingerprints = $fingerprints;
+        $this->failedRanges = $failedRanges;
+        $this->report = $report;
         $this->logger = $logger;
         $this->pauseMilliseconds = $pauseMilliseconds;
     }
 
     /**
-     * Find the products that differ, log their ids, and queue them in the store views that send
+     * Find the products that differ, list their ids, and queue them in the store views that send
      *
      * @param int[] $storeIds Every store view to check
      * @param int[] $sendStoreIds Of them, the ones whose differences are queued
@@ -128,67 +146,88 @@ class CatalogCheck
      */
     public function check(array $storeIds, array $sendStoreIds, array $forcedStoreIds): array
     {
-        $this->toLog = [];
         $send = array_fill_keys($sendStoreIds, true);
         $forced = array_fill_keys($forcedStoreIds, true);
         $seen = [];
         $names = [];
+        $namesHeld = [];
+        $retry = [];
         foreach ($storeIds as $storeId) {
             $seen[$storeId] = $this->fingerprints->isSeen($storeId);
-            $names[$storeId] = $this->changedNames($storeId, $seen[$storeId]);
+            [$names[$storeId], $namesHeld[$storeId]] = $this->changedNames($storeId, $seen[$storeId]);
+            $retry[$storeId] = isset($send[$storeId]) ? $this->failedRanges->get($storeId) : [];
         }
 
+        $this->report->start();
         $deleted = array_fill_keys($storeIds, []);
         $counts = $this->walk($storeIds, function (
             int $storeId,
             array $result,
             array $inCatalog,
-            array $rows
+            array $rows,
+            array $stored
         ) use (
             $send,
             $forced,
             $seen,
             $names,
+            $retry,
             &$deleted
         ): int {
             $changed = array_values(array_intersect($result['changed'], $inCatalog));
-            foreach (array_diff($result['changed'], $inCatalog) as $productId) {
-                $deleted[$storeId][] = $productId;
-            }
+            $gone = array_values(array_diff($result['changed'], $inCatalog));
+            $deleted[$storeId] = array_merge($deleted[$storeId], $gone);
             [$changedRows, $unseenRows] = $this->changedRows($storeId, $rows);
             if ($seen[$storeId]) {
                 $changedRows += $unseenRows;
                 $unseenRows = [];
             }
-            $related = $this->related($storeId, $changed, $inCatalog, $names[$storeId], $changedRows);
-            $this->log($storeId, 'different', $changed);
-            $this->log($storeId, 'related', array_diff($related, $changed));
+            $related = [array_keys($changedRows), $this->using($names[$storeId], $inCatalog, $storeId)];
+            $whole = isset($forced[$storeId]) ? $inCatalog : [];
+            foreach ($retry[$storeId] as $range) {
+                $ids = array_values(array_filter($inCatalog, static function (int $id) use ($range): bool {
+                    return $id >= $range['from'] && $id <= $range['to'];
+                }));
+                $related[] = $this->using(array_map('array_flip', $range['names']), $ids, $storeId);
+                $whole = $range['forced'] ? array_merge($whole, $ids) : $whole;
+            }
+            $related = $this->withParents($changed, array_values(array_unique(array_merge(...$related))));
+            $onlyRelated = array_values(array_diff($related, $changed));
+            $this->report->add($storeId, 'different', $changed);
+            $this->report->add($storeId, 'related', $onlyRelated);
 
             if (isset($send[$storeId])) {
                 // Parents first: once a child is sent and its hash stored, nothing else tells its parent changed.
-                $this->queue->add($storeId, isset($forced[$storeId]) ? $inCatalog : $related, true);
+                $this->queue->add($storeId, array_values(array_unique(array_merge($whole, $related))), true);
                 $this->queue->add($storeId, $changed);
                 $this->fingerprints->save($storeId, RelatedFingerprints::PRODUCT, $changedRows);
+                $this->cleanUp($storeId, array_diff_key($stored, array_flip($inCatalog), array_flip($gone)));
             }
             $this->fingerprints->save($storeId, RelatedFingerprints::PRODUCT, $unseenRows);
 
-            return count(array_diff($related, $changed));
+            return count($onlyRelated);
         });
 
         foreach ($storeIds as $storeId) {
+            $counts[$storeId]['names_held'] = $namesHeld[$storeId];
             $this->handleDeleted($storeId, $deleted[$storeId], isset($send[$storeId]), $counts[$storeId]);
-            if ($counts[$storeId]['failed'] === 0) {
-                if (isset($send[$storeId])) {
-                    foreach ($names[$storeId] as $type => $hashes) {
-                        $this->fingerprints->save($storeId, $type, $hashes);
-                    }
-                }
-                if (!$seen[$storeId]) {
-                    $this->fingerprints->markSeen($storeId);
+            if (isset($send[$storeId])) {
+                // Before the names count as handled: the failed products may show one of them.
+                $this->failedRanges->replace(
+                    $storeId,
+                    $this->failed,
+                    array_map('array_keys', $names[$storeId]),
+                    isset($forced[$storeId])
+                );
+                foreach ($names[$storeId] as $type => $hashes) {
+                    $this->fingerprints->save($storeId, $type, $hashes);
                 }
             }
+            if (!$seen[$storeId] && $counts[$storeId]['failed'] === 0) {
+                $this->fingerprints->markSeen($storeId);
+            }
         }
-        $this->flushLog();
+        $this->report->finish();
 
         return $counts;
     }
@@ -211,13 +250,18 @@ class CatalogCheck
             }
         }
         $counts = $this->walk($storeIds, function (int $storeId, array $result, array $inCatalog, array $rows): int {
-            $this->changeFilter->store($result['hashes'], $storeId);
+            $this->changeFilter->store(
+                $result['hashes'],
+                $storeId,
+                $this->changeFilter->claim($result['stored'], $storeId)
+            );
             $this->fingerprints->save($storeId, RelatedFingerprints::PRODUCT, $rows);
 
             return 0;
         });
         foreach ($storeIds as $storeId) {
             $this->fingerprints->markSeen($storeId);
+            $this->failedRanges->clear($storeId);
         }
 
         return $counts;
@@ -226,18 +270,20 @@ class CatalogCheck
     /**
      * @param int[] $storeIds
      * @param callable $handle Called per group and store view with the store id, the filter's result, the ids in
-     *        the catalog and their row fingerprints; returns how many related products it found
+     *        the catalog, their row fingerprints and the stored hashes; returns how many related products it found
      * @return array<int, array<string, int>>
      * @throws \RuntimeException
      */
     private function walk(array $storeIds, callable $handle): array
     {
         $counts = array_fill_keys($storeIds, self::COUNTS);
-        if (empty($this->idsAfter('catalog_product_entity', 'entity_id', 0))) {
+        if (empty($this->catalogAfter(0))) {
             throw new \RuntimeException('The catalog reads as empty');
         }
 
+        $this->failed = [];
         $lastId = 0;
+        $failedFrom = null;
         while (true) {
             [$productIds, $inCatalog, $stored] = $this->group($storeIds, $lastId);
             if (empty($productIds)) {
@@ -258,7 +304,9 @@ class CatalogCheck
                     $result = $results[$storeId];
                     $result['changed'] = array_values(array_intersect($result['changed'], $own));
                     $result['hashes'] = array_intersect_key($result['hashes'], array_flip($own));
-                    $related = $handle($storeId, $result, $catalogIds, $rows[$storeId]);
+                    $result['stored'] = array_intersect_key($result['stored'], array_flip($own));
+                    $ownStored = array_intersect_key($stored[$storeId], array_flip($productIds));
+                    $related = $handle($storeId, $result, $catalogIds, $rows[$storeId], $ownStored);
 
                     $changed = array_flip($result['changed']);
                     $counts[$storeId]['checked'] += count($own);
@@ -267,10 +315,13 @@ class CatalogCheck
                     $counts[$storeId]['related'] += $related;
                     $counts[$storeId]['deleted'] += count(array_diff_key($changed, array_flip($catalogIds)));
                 }
+                $failedFrom = null;
             } catch (\Throwable $e) {
                 foreach ($storeIds as $storeId) {
                     $counts[$storeId]['failed'] += count($productIds);
                 }
+                $failedFrom = $failedFrom ?? $productIds[0];
+                $this->failed[$failedFrom] = $lastId;
                 $this->logger->error('BradSearch Catalog check: A group of products could not be checked', [
                     'from_id' => $productIds[0],
                     'to_id' => $lastId,
@@ -283,38 +334,47 @@ class CatalogCheck
     }
 
     /**
-     * Categories, options and attributes whose name or definition is not what was last handled
+     * Categories, options and attributes whose name or definition is not what was last handled. When most of a
+     * type is gone at once, the gone ones are held until someone accepts them, and the rest still counts.
      *
      * @param int $storeId
      * @param bool $seen
-     * @return array<string, array<int, string|null>> type => id => new hash, null for a deleted one
-     * @throws \RuntimeException
+     * @return array{0: array<string, array<int, string|null>>, 1: int} type => id => new hash, null for a deleted
+     *         one; and how many are held
      */
     private function changedNames(int $storeId, bool $seen): array
     {
         $changed = [];
+        $held = 0;
         foreach (RelatedDataReader::NAMES as $type) {
             $current = $this->relatedData->names($type, $storeId);
             $stored = $this->fingerprints->stored($storeId, $type);
-            if (count(array_diff_key($stored, $current)) > max(self::MAX_DELETED_MINIMUM, count($stored) / 2)) {
-                throw new \RuntimeException(sprintf(
-                    'Only %d of %d known %s entries were read for store view %d. If they really were deleted, run '
-                    . 'bradsearch:catalog-check:baseline and a full sync',
-                    count($current),
-                    count($stored),
-                    $type,
-                    $storeId
-                ));
+            $goneByState = [];
+            foreach (array_diff_key($stored, $current) as $id => $hash) {
+                $goneByState[RelatedFingerprints::STATES[$hash] ?? 'new'][$id] = null;
             }
+            $gone = ($goneByState['accepted'] ?? []) + ($goneByState['new'] ?? []);
+            $new = $goneByState['new'] ?? [];
+            if (count($new) > max(self::MAX_DELETED_MINIMUM, count($stored) * self::MAX_NAMES_GONE_SHARE)) {
+                $this->logger->error(
+                    'BradSearch Catalog check: Most entries are gone at once, held back. If they really were '
+                    . 'deleted, run bradsearch:catalog-check:accept',
+                    ['store_id' => $storeId, 'type' => $type, 'read' => count($current), 'known' => count($stored)]
+                );
+                $this->fingerprints->hold($storeId, $type, array_keys($new));
+                $gone = $goneByState['accepted'] ?? [];
+                $held += count($new);
+            }
+            $held += count($goneByState['held'] ?? []);
+
             if (!$seen) {
                 $this->fingerprints->save($storeId, $type, array_diff_key($current, $stored));
                 $stored += $current;
             }
-            $changed[$type] = array_diff_assoc($current, $stored)
-                + array_fill_keys(array_keys(array_diff_key($stored, $current)), null);
+            $changed[$type] = array_diff_assoc($current, $stored) + $gone;
         }
 
-        return $changed;
+        return [$changed, $held];
     }
 
     /**
@@ -334,91 +394,93 @@ class CatalogCheck
     }
 
     /**
-     * Products that must be sent although their own hash may be the same
-     *
+     * @param array<string, array<int, mixed>> $names type => changed entries as keys
+     * @param int[] $productIds
      * @param int $storeId
-     * @param int[] $changed
-     * @param int[] $inCatalog
-     * @param array<string, array<int, string|null>> $names From changedNames()
-     * @param array<int, string> $changedRows From changedRows()
-     * @return int[]
+     * @return int[] Of these products, the ones that show one of the entries
      */
-    private function related(int $storeId, array $changed, array $inCatalog, array $names, array $changedRows): array
+    private function using(array $names, array $productIds, int $storeId): array
     {
-        $related = [array_keys($changedRows)];
-        foreach ($names as $type => $hashes) {
-            $related[] = $this->relatedData->productsUsing($type, array_keys($hashes), $inCatalog, $storeId);
-        }
-        // A bundle, grouped or configurable product's price comes from its children, and its hash holds only
-        // their ids.
-        $sources = array_values(array_unique(array_merge($changed, ...$related)));
-        foreach ($this->productRelations->parentsOf($sources) as $parentIds) {
-            $related[] = $parentIds;
+        $using = [];
+        foreach ($names as $type => $entries) {
+            $using[] = $this->relatedData->productsUsing($type, array_keys($entries), $productIds, $storeId);
         }
 
-        return array_values(array_unique(array_merge([], ...$related)));
+        return array_merge([], ...$using);
     }
 
     /**
+     * A bundle, grouped or configurable product's price comes from its children, and its hash holds only their
+     * ids.
+     *
+     * @param int[] $changed
+     * @param int[] $related Products to send although their own hash may be the same
+     * @return int[] $related and the parents of both
+     */
+    private function withParents(array $changed, array $related): array
+    {
+        $parents = $this->productRelations->parentsOf(array_values(array_unique(array_merge($changed, $related))));
+
+        return array_values(array_unique(array_merge($related, ...array_values($parents))));
+    }
+
+    /**
+     * Deletions are judged once: what an earlier check held or sent does not count again, so it cannot hide or
+     * hold a later deletion.
+     *
      * @param int $storeId
-     * @param int[] $deleted
+     * @param int[] $gone
      * @param bool $send
-     * @param array<string, int> $count Changed when the deletions are refused
+     * @param array<string, int> $count Changed when deletions are held
      * @return void
      */
-    private function handleDeleted(int $storeId, array $deleted, bool $send, array &$count): void
+    private function handleDeleted(int $storeId, array $gone, bool $send, array &$count): void
     {
-        if (count($deleted) > max(self::MAX_DELETED_MINIMUM, $count['checked'] * self::MAX_DELETED_SHARE)) {
+        $known = $this->queue->deletions($storeId);
+        if ($count['failed'] === 0) {
+            $this->queue->release($storeId, array_values(array_diff(array_keys(array_filter($known)), $gone)));
+        }
+
+        $new = array_values(array_diff($gone, array_keys($known)));
+        $held = array_values(array_intersect($gone, array_keys(array_filter($known))));
+        if (count($new) > max(self::MAX_DELETED_MINIMUM, $count['checked'] * self::MAX_DELETED_SHARE)) {
             $this->logger->error(
-                'BradSearch Catalog check: Too many products are gone at once, not treated as deleted. If they '
-                . 'really were deleted, run bradsearch:catalog-check:baseline and a full sync',
-                ['store_id' => $storeId, 'product_count' => count($deleted)]
+                'BradSearch Catalog check: Too many products are gone at once, held back. If they really were '
+                . 'deleted, run bradsearch:catalog-check:accept',
+                ['store_id' => $storeId, 'product_count' => count($new)]
             );
-            $count['different'] -= count($deleted);
-            $count['deleted'] = 0;
-            $count['deleted_refused'] = count($deleted);
+            $this->queue->hold($storeId, $new);
+            $held = array_merge($held, $new);
+        } elseif ($send) {
+            $this->queue->addDeleted($storeId, $new);
+        }
+
+        $this->report->add($storeId, 'deleted', array_values(array_diff($gone, $held)));
+        $this->report->add($storeId, 'deletion held', $held);
+        $count['different'] -= count($held);
+        $count['deleted'] -= count($held);
+        $count['deletions_held'] = count($held);
+    }
+
+    /**
+     * Products gone from the catalog whose deletion BradSearch was told about. Created again with the same id,
+     * one has no hash and is found like any new product.
+     *
+     * @param int $storeId
+     * @param array<int, string> $stored product id => stored hash
+     * @return void
+     */
+    private function cleanUp(int $storeId, array $stored): void
+    {
+        if (empty($stored)) {
             return;
         }
-
-        $this->log($storeId, 'deleted', $deleted);
-        if ($send) {
-            $this->queue->add($storeId, $deleted);
-        }
-    }
-
-    /**
-     * @param int $storeId
-     * @param string $reason
-     * @param int[] $productIds
-     * @return void
-     */
-    private function log(int $storeId, string $reason, array $productIds): void
-    {
-        $this->toLog[$storeId][$reason] = array_merge($this->toLog[$storeId][$reason] ?? [], array_values($productIds));
-        if (count($this->toLog[$storeId][$reason]) >= self::LOG_IDS) {
-            $this->flushLog();
-        }
-    }
-
-    /**
-     * Every id, so the result can be compared with what a full sync finds
-     *
-     * @return void
-     */
-    private function flushLog(): void
-    {
-        foreach ($this->toLog as $storeId => $reasons) {
-            foreach ($reasons as $reason => $productIds) {
-                foreach (array_chunk($productIds, self::LOG_IDS) as $ids) {
-                    $this->logger->info('BradSearch Catalog check: Products to send', [
-                        'store_id' => $storeId,
-                        'reason' => $reason,
-                        'product_ids' => implode(',', $ids)
-                    ]);
-                }
-            }
-        }
-        $this->toLog = [];
+        $this->changeFilter->drop($stored, $storeId);
+        $this->fingerprints->save(
+            $storeId,
+            RelatedFingerprints::PRODUCT,
+            array_fill_keys(array_keys($stored), null)
+        );
     }
 
     /**
@@ -426,15 +488,15 @@ class CatalogCheck
      *
      * @param int[] $storeIds
      * @param int $afterId
-     * @return array{0: int[], 1: int[], 2: array<int, array<int, int>>} ids, ids in the catalog, store id => ids
-     *         with a stored hash as keys
+     * @return array{0: int[], 1: int[], 2: array<int, array<int, string>>} ids, ids in the catalog, store id =>
+     *         product id => stored hash
      */
     private function group(array $storeIds, int $afterId): array
     {
-        $catalog = $this->idsAfter('catalog_product_entity', 'entity_id', $afterId);
+        $catalog = $this->catalogAfter($afterId);
         $stored = [];
         foreach ($storeIds as $storeId) {
-            $stored[$storeId] = array_flip($this->idsAfter(self::STATE_TABLE, 'product_id', $afterId, $storeId));
+            $stored[$storeId] = $this->storedAfter($afterId, $storeId);
         }
 
         $productIds = array_values(array_unique(array_merge($catalog, ...array_map('array_keys', array_values($stored)))));
@@ -444,24 +506,38 @@ class CatalogCheck
     }
 
     /**
-     * @param string $table
-     * @param string $column
      * @param int $afterId
-     * @param int|null $storeId
      * @return int[]
      */
-    private function idsAfter(string $table, string $column, int $afterId, ?int $storeId = null): array
+    private function catalogAfter(int $afterId): array
     {
         $connection = $this->resource->getConnection();
-        $select = $connection->select()
-            ->from($this->resource->getTableName($table), [$column])
-            ->where("$column > ?", $afterId)
-            ->order("$column ASC")
-            ->limit(self::GROUP_SIZE);
-        if ($storeId !== null) {
-            $select->where('store_id = ?', $storeId);
-        }
 
-        return array_map('intval', $connection->fetchCol($select));
+        return array_map('intval', $connection->fetchCol(
+            $connection->select()
+                ->from($this->resource->getTableName('catalog_product_entity'), ['entity_id'])
+                ->where('entity_id > ?', $afterId)
+                ->order('entity_id ASC')
+                ->limit(self::GROUP_SIZE)
+        ));
+    }
+
+    /**
+     * @param int $afterId
+     * @param int $storeId
+     * @return array<int, string> product id => stored hash
+     */
+    private function storedAfter(int $afterId, int $storeId): array
+    {
+        $connection = $this->resource->getConnection();
+
+        return array_map('strval', $connection->fetchPairs(
+            $connection->select()
+                ->from($this->resource->getTableName(self::STATE_TABLE), ['product_id', 'hash'])
+                ->where('product_id > ?', $afterId)
+                ->where('store_id = ?', $storeId)
+                ->order('product_id ASC')
+                ->limit(self::GROUP_SIZE)
+        ));
     }
 }

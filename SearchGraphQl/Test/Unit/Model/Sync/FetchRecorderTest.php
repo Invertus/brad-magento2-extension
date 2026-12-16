@@ -79,13 +79,36 @@ class FetchRecorderTest extends TestCase
         $this->fetchGate = $this->createMock(FetchGate::class);
     }
 
-    public function testOnlyAReadOfNamedProductsIsNotedForTheCatalogCheck(): void
+    public function testTheCatalogCheckIsToldOfABatchReadAndOfAFullSyncPage(): void
     {
-        $this->fetchGate->expects($this->once())->method('noteRead')->with([11, 12]);
+        $this->fetchGate->expects($this->once())->method('noteRead')->with(1, [11, 12]);
+        $this->fetchGate->expects($this->once())->method('noteFullSyncPage');
 
         $recorder = $this->recorder();
         $recorder->record(1, [400, null], [11, 12]);
         $recorder->recordRange(1, [400, null], 0, 100);
+        $recorder->flush();
+        $recorder->flush();
+    }
+
+    public function testAFullSyncPageCountsWithoutACursorAndAProductCountDoesNot(): void
+    {
+        $this->fetchGate->expects($this->once())->method('noteFullSyncPage');
+
+        $recorder = $this->recorder();
+        $recorder->recordRange(1, [400, null], 0, 1, false);
+        $recorder->flush();
+        $recorder->recordRange(1, null, 0, 100);
+        $recorder->flush();
+    }
+
+    public function testARecordedReadSurvivesAFailureToTellTheCatalogCheck(): void
+    {
+        $this->fetchGate->method('noteRead')->willThrowException(new \RuntimeException('flag locked'));
+        $this->changelogReader->expects($this->once())->method('getProductsChangedAfter')->willReturn([]);
+
+        $recorder = $this->recorder();
+        $recorder->record(1, [400, null], [11]);
         $recorder->flush();
     }
 

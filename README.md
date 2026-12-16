@@ -35,6 +35,25 @@ cataloginventory_stock`). Live sync reads its changelog to send stock changes. I
 each product's stock status with the one it last saw, which finds changes that leave no
 changelog row (imports that write the status directly, orders).
 
+### Nightly catalog check
+
+Live sync reads Magento's changelogs, so it misses a direct database edit, a renamed category or a changed tax rate.
+The nightly check compares the whole catalog with what BradSearch was sent. It is off by default and set per store
+view under **Real-time Sync Configuration → Nightly Catalog Check**:
+
+1. **Report only**: the products it finds are listed in `var/log/bradsearch_catalog_check.csv` (the list of the check
+   before is kept as `bradsearch_catalog_check.previous.csv`), the counts in `var/log/bradsearch.log`. Nothing is sent.
+2. Before **Send changed products**, run `bin/magento bradsearch:catalog-check:baseline` and then a full sync in BradSearch.
+   Until the baseline has finished nothing is sent, and an admin system message says so. The baseline records the
+   catalog as already sent, so changes made before it reach BradSearch only with that full sync. It also removes the
+   products that were still waiting to be sent. Run both again when the admin message asks for it, as after adding or
+   removing a price calculator module.
+
+The check sends 100 products at a time, waits until BradSearch has read them, and waits while a full sync runs. When
+very many products, categories or options are gone at once, it holds those deletions back and shows an admin message.
+If they really were deleted, run `bin/magento bradsearch:catalog-check:accept`.
+[`SearchGraphQl/SYNC_COVERAGE.md`](SearchGraphQl/SYNC_COVERAGE.md) lists what the check does and does not see.
+
 ## Extending
 
 - **Custom price logic for the `bradProducts` sync?** Implement

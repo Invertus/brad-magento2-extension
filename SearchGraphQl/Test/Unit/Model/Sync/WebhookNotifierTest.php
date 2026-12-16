@@ -22,13 +22,17 @@ class WebhookNotifierTest extends TestCase
     /** @var array<string, string> */
     private array $headers = [];
 
+    private int $status = 200;
+
     protected function setUp(): void
     {
         $this->curl = $this->createMock(Curl::class);
         $this->curl->method('addHeader')->willReturnCallback(function (string $name, string $value): void {
             $this->headers[$name] = $value;
         });
-        $this->curl->method('getStatus')->willReturn(200);
+        $this->curl->method('getStatus')->willReturnCallback(function (): int {
+            return $this->status;
+        });
         $this->curl->method('getBody')->willReturn('{}');
     }
 
@@ -60,6 +64,47 @@ class WebhookNotifierTest extends TestCase
 
         $this->assertSame($notifier->destination(1), $notifier->destination(2));
         $this->assertNotSame($notifier->destination(1), $notifier->destination(3));
+    }
+
+    /**
+     * The catalog check waits for BradSearch to read a batch unless it certainly will not.
+     */
+    public function testOnlyAnAnswerOf4xxOrNoConnectionIsARefusal(): void
+    {
+        $notifier = $this->notifier();
+        foreach ([401 => true, 429 => true, 500 => false, 504 => false, 200 => false] as $status => $refused) {
+            $this->status = $status;
+            $this->assertSame($status === 200, $notifier->notify([11], 1, 500, true));
+            $this->assertSame($refused, $notifier->wasRefused(), (string)$status);
+        }
+        // No webhook URL in store view 2.
+        $notifier->notify([11], 2, 500, true);
+        $this->assertTrue($notifier->wasRefused());
+    }
+
+    /**
+     * @dataProvider connectionErrors
+     */
+    public function testAConnectionErrorIsARefusalOnlyWhenNothingWasSent(string $message, bool $refused): void
+    {
+        $this->curl->method('post')->willThrowException(new \Exception($message));
+        $notifier = $this->notifier();
+
+        $this->assertFalse($notifier->notify([11], 1, 500, true));
+        $this->assertSame($refused, $notifier->wasRefused());
+    }
+
+    /**
+     * @return array<int, array{0: string, 1: bool}>
+     */
+    public static function connectionErrors(): array
+    {
+        return [
+            ['Could not resolve host: brad.example', true],
+            ['Failed to connect to brad.example port 443 after 2 ms: Connection refused', true],
+            ['Operation timed out after 30001 milliseconds with 0 bytes received', false],
+            ['Recv failure: Connection reset by peer', false],
+        ];
     }
 
     private function notifier(): WebhookNotifier

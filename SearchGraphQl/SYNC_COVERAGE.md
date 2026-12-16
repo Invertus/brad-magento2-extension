@@ -8,6 +8,10 @@ Every field brad-app's products query returns, where it comes from, and what not
 - **names** - the nightly check's fingerprint per category, option or attribute (`RelatedDataReader::names`).
 - **rows** - the nightly check's fingerprint of the product's other rows (`RelatedDataReader::productRows`).
 - **settings** - the nightly check's store-wide settings (`StoreWideSettings`). A change sends the whole store view.
+  Of the tax tables only the rates the store view calculates with count: for a guest at the default address and for
+  the price's own tax at the shipping origin, per product tax class (`MagentoStoreSettings::taxRates`). Magento works
+  them out, so every input of a rate counts: country, region, postcode, customer groups, rules, priorities. Of the
+  currency rates only the one from the base to the store view's default currency counts.
 - **parents** - a changed child also sends its bundle, grouped and configurable parents.
 - **NOTHING** - no check sees it. Only a full sync does.
 
@@ -52,6 +56,18 @@ Every field brad-app's products query returns, where it comes from, and what not
 Whether a product is returned at all: status, visibility, website and existence are in the hash;
 `cataloginventory/options/show_out_of_stock` is in the settings.
 
+## Deletions
+
+A product gone from the catalog is sent like a change. When more than 1% of a store view's products, and more than
+100, are gone since the last check, those deletions are held and everything else is still sent. The same goes for
+categories, options and attributes when more than half of a type, and more than 100, are gone. An admin sees a system
+message; `bin/magento bradsearch:catalog-check:accept` sends them. A product that comes back is taken off the list.
+
+BradSearch has its own limit for real-time deletions, 1% of the store and at least 100 in 24 hours. Above it BradSearch
+accepts the push, and keeps the products in search until someone approves the deletion there. The extension counts such
+a deletion as sent and does not send it again: BradSearch keeps its own list of them. So after `accept` many deletions
+can need a second approval in BradSearch.
+
 ## What no check sees
 
 - The content of a CMS block or widget included in a description.
@@ -60,6 +76,9 @@ Whether a product is returned at all: status, visibility, website and existence 
 - Non-default stocks of Magento's multi-source inventory. bradProducts does not return them either.
 - A direct edit of `eav_entity_attribute` (an attribute taken out of an attribute set). Magento itself deletes the
   products' values then, which the hash sees.
+- The tax of customers in other groups than the guest and the default one, in other currencies than the store view's
+  default, or at another address. BradSearch is sent one price per store view.
+- A setting of a third-party module or a price calculator that no `StoreWideSettingsProviderInterface` names.
 - `bradFeatures` (the attribute definitions behind the index's field mapping). It is not part of a product, and a
   products push does not refresh it.
 

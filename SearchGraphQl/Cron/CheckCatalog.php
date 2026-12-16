@@ -8,6 +8,8 @@ namespace BradSearch\SearchGraphQl\Cron;
 
 use BradSearch\SearchGraphQl\Model\Config\Source\CatalogCheckMode;
 use BradSearch\SearchGraphQl\Model\Sync\CatalogCheck;
+use BradSearch\SearchGraphQl\Model\Sync\CatalogCheckNotices;
+use BradSearch\SearchGraphQl\Model\Sync\CatalogCheckReport;
 use BradSearch\SearchGraphQl\Model\Sync\CatalogCheckStores;
 use BradSearch\SearchGraphQl\Model\Sync\StoreWideSettings;
 use Magento\Framework\Lock\LockManagerInterface;
@@ -36,6 +38,11 @@ class CheckCatalog
     private StoreWideSettings $settings;
 
     /**
+     * @var CatalogCheckNotices
+     */
+    private CatalogCheckNotices $notices;
+
+    /**
      * @var LockManagerInterface
      */
     private LockManagerInterface $lockManager;
@@ -49,6 +56,7 @@ class CheckCatalog
      * @param CatalogCheckStores $stores
      * @param CatalogCheck $check
      * @param StoreWideSettings $settings
+     * @param CatalogCheckNotices $notices
      * @param LockManagerInterface $lockManager
      * @param LoggerInterface $logger
      */
@@ -56,12 +64,14 @@ class CheckCatalog
         CatalogCheckStores $stores,
         CatalogCheck $check,
         StoreWideSettings $settings,
+        CatalogCheckNotices $notices,
         LockManagerInterface $lockManager,
         LoggerInterface $logger
     ) {
         $this->stores = $stores;
         $this->check = $check;
         $this->settings = $settings;
+        $this->notices = $notices;
         $this->lockManager = $lockManager;
         $this->logger = $logger;
     }
@@ -71,9 +81,12 @@ class CheckCatalog
      */
     public function execute(): void
     {
-        $send = $this->stores->inMode(CatalogCheckMode::SEND);
-        $storeIds = array_merge($send, $this->stores->inMode(CatalogCheckMode::REPORT));
+        $storeIds = array_merge(
+            $this->stores->inMode(CatalogCheckMode::SEND),
+            $this->stores->inMode(CatalogCheckMode::REPORT)
+        );
         if (empty($storeIds)) {
+            $this->notices->replace([]);
             return;
         }
         if (!$this->lockManager->lock(self::LOCK, 0)) {
@@ -82,9 +95,10 @@ class CheckCatalog
         }
 
         try {
-            $this->run($storeIds, $send);
+            $this->run($storeIds, $this->stores->sending());
         } catch (\Throwable $e) {
             $this->logger->error('BradSearch Catalog check: Failed', ['error' => $e->getMessage()]);
+            $this->notices->replace([CatalogCheckNotices::FAILED => $storeIds] + $this->notices->all());
         } finally {
             $this->lockManager->unlock(self::LOCK);
         }
@@ -92,12 +106,20 @@ class CheckCatalog
 
     /**
      * @param int[] $storeIds
-     * @param int[] $send
+     * @param int[] $send Of them, the ones that send
      * @return void
      */
     private function run(array $storeIds, array $send): void
     {
         $start = microtime(true);
+        $noBaseline = array_values(array_diff($this->stores->inMode(CatalogCheckMode::SEND), $send));
+        if (!empty($noBaseline)) {
+            $this->logger->error(
+                'BradSearch Catalog check: Only reporting for these store views, nothing is sent: run '
+                . 'bradsearch:catalog-check:baseline, then a full sync',
+                ['store_ids' => $noBaseline]
+            );
+        }
         $current = [];
         $changed = [];
         foreach ($storeIds as $storeId) {
@@ -112,15 +134,32 @@ class CheckCatalog
         $counts = $this->check->check($storeIds, $send, $forced);
 
         $seconds = (int)round(microtime(true) - $start);
+        $held = [];
+        $failed = [];
         foreach ($counts as $storeId => $count) {
-            // Products of a failed group were not queued, so the next check must see the change again.
-            if (in_array($storeId, $forced, true) && $count['failed'] === 0) {
+            // Products that could not be checked are in the failed ranges, the next check sends them.
+            if (in_array($storeId, $forced, true)) {
                 $this->settings->remember($storeId, $current[$storeId]);
+            }
+            if ($count['deletions_held'] + $count['names_held'] > 0) {
+                $held[] = $storeId;
+            }
+            if ($count['failed'] > 0) {
+                $failed[] = $storeId;
             }
             $this->logger->info('BradSearch Catalog check: Finished', [
                 'store_id' => $storeId,
                 'mode' => in_array($storeId, $send, true) ? CatalogCheckMode::SEND : CatalogCheckMode::REPORT,
-            ] + $count + ['settings_changed' => $changed[$storeId], 'seconds' => $seconds]);
+            ] + $count + [
+                'settings_changed' => $changed[$storeId],
+                'products_in' => CatalogCheckReport::FILE,
+                'seconds' => $seconds,
+            ]);
         }
+        $this->notices->replace([
+            CatalogCheckNotices::BASELINE => $noBaseline,
+            CatalogCheckNotices::HELD => $held,
+            CatalogCheckNotices::FAILED => $failed,
+        ]);
     }
 }

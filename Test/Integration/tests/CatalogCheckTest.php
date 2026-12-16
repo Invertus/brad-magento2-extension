@@ -16,23 +16,45 @@ class CatalogCheckTest extends IntegrationTestCase
 
     protected function setUp(): void
     {
+        $this->cleanUp();
         $this->resetBradSearch();
-        $this->stubBradSearch([
-            'request' => ['method' => 'POST', 'urlPath' => self::WEBHOOK_PATH],
-            'response' => ['status' => 200, 'jsonBody' => ['status' => 'ok']],
-        ]);
+        $this->answer(200);
         $this->db()->exec('DELETE FROM bradsearch_catalog_check_queue');
+        $this->db()->exec('DELETE FROM bradsearch_resend_product');
+        $this->db()->exec('DELETE FROM bradsearch_held_product');
         $this->db()->exec("DELETE FROM flag WHERE flag_code LIKE 'bradsearch%'");
         $this->db()->exec('DELETE FROM bradsearch_related_fingerprint');
         $this->setMode('send');
         $this->runCli('bradsearch:catalog-check:baseline');
+        // What the last test left for Magento's indexes would keep the sync waiting.
+        $this->runCronJob('index', 'indexer_update_all_views');
+        $this->runCronJob('default', 'bradsearch_sync_changed_products');
+        $this->clearBradSearchJournal();
     }
 
     protected function tearDown(): void
     {
         $this->setMode('off');
-        $this->db()->exec("DELETE FROM tax_calculation_rate WHERE code = 'catalog-check-test'");
+        $this->cleanUp();
+    }
+
+    /**
+     * Before a test too: one that was killed leaves its data in a stack that is used again
+     */
+    private function cleanUp(): void
+    {
+        $this->db()->exec("DELETE FROM tax_calculation WHERE tax_calculation_rule_id IN
+            (SELECT tax_calculation_rule_id FROM tax_calculation_rule WHERE code LIKE 'catalog-check-test%')");
+        $this->db()->exec("DELETE FROM tax_calculation_rule WHERE code LIKE 'catalog-check-test%'");
+        $this->db()->exec("DELETE FROM tax_calculation_rate WHERE code LIKE 'catalog-check-test%'");
+        $this->db()->exec("DELETE FROM directory_currency_rate WHERE currency_from = 'JPY'");
+        $this->db()->exec("DELETE FROM catalog_product_entity WHERE sku LIKE 'CHECK-%'");
+        $this->db()->exec('DELETE FROM catalog_product_relation');
+        $this->db()->exec("UPDATE catalog_product_entity_varchar SET value = 'Brad Integration Beta' WHERE value LIKE 'Name %'");
+        $this->db()->exec("DELETE FROM catalog_category_entity WHERE path = 'check'");
         $this->db()->exec('DELETE FROM catalog_product_entity_tier_price');
+        $this->db()->exec("DELETE FROM url_rewrite WHERE request_path IN ('check-old', 'check-other')");
+        $this->db()->exec("UPDATE eav_attribute SET frontend_input = 'text' WHERE attribute_code = 'meta_title'");
         $this->db()->exec("DELETE FROM eav_attribute_option WHERE option_id IN
             (SELECT option_id FROM eav_attribute_option_value WHERE value LIKE 'check-%')");
     }
@@ -64,7 +86,7 @@ class CatalogCheckTest extends IntegrationTestCase
         $id = $this->productId('BRAD-IT-BETA');
         $this->changeNameWithoutTriggers('BRAD-IT-BETA');
         $this->checkAndSend();
-        $this->assertNull($this->batchReadAt());
+        $this->assertFalse($this->flag('bradsearch_catalog_check_read'));
 
         $response = $this->graphQl(
             "{ bradProducts(filter: {entity_id: {in: [\"$id\"]}}, pageSize: 300) { items { id } } }",
@@ -73,7 +95,7 @@ class CatalogCheckTest extends IntegrationTestCase
         );
         $this->assertNoGraphQlErrors($response);
 
-        $this->assertNotNull($this->batchReadAt());
+        $this->assertNotNull(json_decode((string)$this->flag('bradsearch_catalog_check_read'), true)['read_at']);
     }
 
     public function testADeletedProductIsSentOnce(): void
@@ -104,28 +126,100 @@ class CatalogCheckTest extends IntegrationTestCase
         $this->assertSame([], $this->pushedIds());
         $this->assertSame($before, $this->storedState());
         $this->assertSame('0', (string)$this->db()->query('SELECT COUNT(*) FROM bradsearch_catalog_check_queue')->fetchColumn());
-        $log = array_slice(file('/var/www/html/var/log/bradsearch.log') ?: [], -2);
-        $this->assertStringContainsString(
-            '"reason":"different","product_ids":"' . $this->productId('BRAD-IT-BETA') . '"',
-            $log[0]
+        $this->assertSame(
+            "store_id,reason,product_id\n1,different,{$this->productId('BRAD-IT-BETA')}\n",
+            file_get_contents('/var/www/html/var/log/bradsearch_catalog_check.csv')
         );
-        $this->assertStringContainsString('"mode":"report"', $log[1]);
-        $this->assertStringContainsString('"different":1', $log[1]);
+        $log = array_slice(file('/var/www/html/var/log/bradsearch.log') ?: [], -1);
+        $this->assertStringContainsString('"mode":"report"', $log[0]);
+        $this->assertStringContainsString('"different":1', $log[0]);
     }
 
     public function testAStoreWideSettingChangeSendsEveryProductOnce(): void
     {
-        $this->db()->exec("INSERT INTO tax_calculation_rate (tax_country_id, tax_region_id, tax_postcode, code, rate)
-            VALUES ('LT', 0, '*', 'catalog-check-test', 21)");
+        $this->taxRate('US', 21);
 
         $this->checkAndSend();
-        $all = array_map('intval', $this->db()->query('SELECT entity_id FROM catalog_product_entity ORDER BY entity_id')
-            ->fetchAll(\PDO::FETCH_COLUMN));
-        $this->assertSame([$all], $this->pushedIds());
+        $this->assertSame([$this->catalog()], $this->pushedIds());
 
         $this->openGate();
         $this->checkAndSend();
         $this->assertCount(1, $this->pushedIds());
+    }
+
+    /**
+     * Each of these sent the whole catalog before.
+     */
+    public function testATaxOrCurrencyRateTheStoreViewDoesNotUseSendsNothing(): void
+    {
+        $this->taxRate('LT', 21);
+        $this->db()->exec("INSERT INTO directory_currency_rate VALUES ('JPY', 'THB', 0.23)");
+
+        $this->checkAndSend();
+
+        $this->assertSame([], $this->pushedIds());
+    }
+
+    /**
+     * Settings that decide which tax rate is used, with a rate that then applies
+     *
+     * @return array<string, array{0: string, 1: string}> change SQL, undo SQL
+     */
+    public static function taxInputs(): array
+    {
+        $config = static function (string $path, string $value): array {
+            return [
+                "REPLACE INTO core_config_data (scope, scope_id, path, value) VALUES ('default', 0, '$path', '$value')",
+                "DELETE FROM core_config_data WHERE path = '$path'",
+            ];
+        };
+
+        return [
+            'guest group tax class' => [
+                'UPDATE customer_group SET tax_class_id = 2 WHERE customer_group_id = 0',
+                'UPDATE customer_group SET tax_class_id = 3 WHERE customer_group_id = 0',
+            ],
+            'default customer group' => $config('customer/create_account/default_group', '0'),
+            'shipping origin country' => $config('shipping/origin/country_id', 'LT'),
+            'shipping origin postcode' => $config('shipping/origin/postcode', '11111'),
+            'weee display in lists' => $config('tax/weee/display_list', '2'),
+            'weee display' => $config('tax/weee/display', '2'),
+            'weee tax' => $config('tax/weee/apply_vat', '1'),
+        ];
+    }
+
+    /**
+     * @dataProvider taxInputs
+     */
+    public function testEveryInputOfTheTaxSendsTheStoreView(string $change, string $undo): void
+    {
+        $this->taxRate('US', 10);
+        $this->taxRate('US', 5, 'catalog-check-test-post', '11111');
+        $this->taxRate('LT', 21, 'catalog-check-test-lt');
+        // Guests and the default group pay different rates, so using the other group's shows.
+        $this->db()->exec('UPDATE customer_group SET tax_class_id = 4 WHERE customer_group_id = 1');
+        $this->db()->exec("INSERT IGNORE INTO tax_class VALUES (4, 'check', 'CUSTOMER')");
+        $this->db()->exec("INSERT INTO tax_calculation (tax_calculation_rate_id, tax_calculation_rule_id,
+                customer_tax_class_id, product_tax_class_id)
+            SELECT tax_calculation_rate_id, tax_calculation_rule_id, 4, product_tax_class_id FROM tax_calculation
+            WHERE tax_calculation_rate_id IN (SELECT tax_calculation_rate_id FROM tax_calculation_rate
+                WHERE code <> 'catalog-check-test')");
+        $this->runCli('cache:clean config');
+        $this->runCli('bradsearch:catalog-check:baseline');
+        $this->checkAndSend();
+        $this->assertSame([], $this->pushedIds());
+
+        try {
+            $this->db()->exec($change);
+            $this->runCli('cache:clean config');
+            $this->checkAndSend();
+            $this->assertSame([$this->catalog()], $this->pushedIds());
+        } finally {
+            $this->db()->exec($undo);
+            $this->db()->exec('UPDATE customer_group SET tax_class_id = 3 WHERE customer_group_id = 1');
+            $this->db()->exec("DELETE FROM tax_class WHERE class_name = 'check'");
+            $this->runCli('cache:clean config');
+        }
     }
 
     /**
@@ -154,6 +248,24 @@ class CatalogCheckTest extends IntegrationTestCase
                 REPLACE INTO catalog_product_entity_int (attribute_id, store_id, entity_id, value)
                     VALUES ({$attribute('manufacturer')}, 0, {id}, @option)",
                 "UPDATE eav_attribute_option_value SET value = 'check-brand renamed' WHERE value = 'check-brand'",
+            ],
+            'option renamed in the store view' => [
+                "INSERT INTO eav_attribute_option (attribute_id, sort_order) VALUES ({$attribute('manufacturer')}, 0);
+                SET @option = LAST_INSERT_ID();
+                INSERT INTO eav_attribute_option_value (option_id, store_id, value) VALUES (@option, 0, 'check-all'),
+                    (@option, 1, 'check-view');
+                REPLACE INTO catalog_product_entity_int (attribute_id, store_id, entity_id, value)
+                    VALUES ({$attribute('manufacturer')}, 0, {id}, @option)",
+                "UPDATE eav_attribute_option_value SET value = 'check-view renamed' WHERE value = 'check-view'",
+            ],
+            'multiselect option renamed' => [
+                "UPDATE eav_attribute SET frontend_input = 'multiselect' WHERE attribute_id = {$attribute('meta_title')};
+                INSERT INTO eav_attribute_option (attribute_id, sort_order) VALUES ({$attribute('meta_title')}, 0);
+                SET @option = LAST_INSERT_ID();
+                INSERT INTO eav_attribute_option_value (option_id, store_id, value) VALUES (@option, 0, 'check-multi');
+                REPLACE INTO catalog_product_entity_varchar (attribute_id, store_id, entity_id, value)
+                    VALUES ({$attribute('meta_title')}, 0, {id}, CONCAT('999999,', @option))",
+                "UPDATE eav_attribute_option_value SET value = 'check-multi renamed' WHERE value = 'check-multi'",
             ],
             'option deleted' => [
                 "INSERT INTO eav_attribute_option (attribute_id, sort_order) VALUES ({$attribute('manufacturer')}, 99);
@@ -203,10 +315,22 @@ class CatalogCheckTest extends IntegrationTestCase
         $this->assertCount(1, $this->pushedIds());
     }
 
+    public function testARedirectOrAnotherStoreViewsUrlSendsNothing(): void
+    {
+        $id = $this->productId('BRAD-IT-BETA');
+        $this->db()->exec("INSERT INTO url_rewrite (entity_type, entity_id, request_path, target_path, redirect_type, store_id)
+            VALUES ('product', $id, 'check-old', 'check-new', 301, 1), ('product', $id, 'check-other', 'check', 0, 99)");
+
+        $this->checkAndSend();
+
+        $this->assertSame([], $this->pushedIds());
+    }
+
     public function testTheFirstCheckWithNothingStoredSendsProductsButOnlyRemembersNames(): void
     {
         $this->db()->exec('DELETE FROM bradsearch_related_fingerprint');
-        $this->db()->exec("DELETE FROM flag WHERE flag_code LIKE 'bradsearch%'");
+        $this->db()->exec("DELETE FROM flag WHERE flag_code LIKE 'bradsearch%'
+            AND flag_code NOT LIKE 'bradsearch\\_catalog\\_check\\_baseline%'");
         $id = $this->productId('BRAD-IT-BETA');
         $this->db()->exec("DELETE FROM bradsearch_product_state WHERE product_id = $id");
 
@@ -243,21 +367,14 @@ class CatalogCheckTest extends IntegrationTestCase
     {
         $id = $this->productId('BRAD-IT-BETA');
         $this->changeNameWithoutTriggers('BRAD-IT-BETA');
-        $before = $this->storedState();
         $this->resetBradSearch();
-        $this->stubBradSearch([
-            'request' => ['method' => 'POST', 'urlPath' => self::WEBHOOK_PATH],
-            'response' => ['status' => 503],
-        ]);
+        $this->answer(503);
         $this->checkAndSend();
         $this->assertSame([(string)$id], $this->queuedIds());
-        $this->assertSame($before, $this->storedState());
+        $this->assertStringStartsWith('sending:', $this->storedHash($id));
 
         $this->resetBradSearch();
-        $this->stubBradSearch([
-            'request' => ['method' => 'POST', 'urlPath' => self::WEBHOOK_PATH],
-            'response' => ['status' => 200, 'jsonBody' => ['status' => 'ok']],
-        ]);
+        $this->answer(200);
         $this->openGate();
         $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
 
@@ -286,7 +403,7 @@ class CatalogCheckTest extends IntegrationTestCase
         $id = $this->productId('BRAD-IT-BETA');
         $this->changeNameWithoutTriggers('BRAD-IT-BETA');
         $this->checkAndSend();
-        $this->db()->exec("DELETE FROM bradsearch_product_state WHERE product_id = $id");
+        $this->forget($id);
 
         $this->openGate();
         $this->checkAndSend();
@@ -353,6 +470,319 @@ class CatalogCheckTest extends IntegrationTestCase
     }
 
     /**
+     * The check queued the child for something else; then it changed, and real-time sync found the new
+     * hash already stored and told nobody about the parent.
+     */
+    public function testTheParentOfAChildThatIsSentFromTheQueueIsSentToo(): void
+    {
+        $child = $this->productId('BRAD-IT-BETA');
+        $parent = $this->productId('BRAD-IT-ALPHA');
+        $this->db()->exec("INSERT INTO catalog_product_relation VALUES ($parent, $child)");
+        $this->queue($child);
+        $this->rename($child, 201);
+
+        $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
+        $this->runCronJob('default', 'bradsearch_sync_changed_products');
+        $this->openGate();
+        $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
+
+        $this->assertSame([[$child], [$parent]], $this->pushedIds());
+    }
+
+    /**
+     * The check's push of name 101 is still open while real-time sync sends 102: the older hash must not win,
+     * or the change back to 101 is taken for already sent.
+     */
+    public function testAChangeBackAfterBothJobsSentTheProductAtOnceIsSent(): void
+    {
+        $id = $this->productId('BRAD-IT-BETA');
+        $this->rename($id, 101);
+        $this->queue($id);
+        $this->whileAPushIsOpen(function () use ($id): void {
+            $this->answer(200);
+            $this->rename($id, 102);
+            $this->runCronJob('default', 'bradsearch_sync_changed_products');
+        });
+        $this->assertSame([[$id], [$id]], $this->pushedIds());
+
+        $this->rename($id, 101);
+        $this->runCronJob('default', 'bradsearch_sync_changed_products');
+
+        $this->assertSame([[$id], [$id], [$id]], $this->pushedIds());
+    }
+
+    public function testAProductThatCouldNotBeBuiltWhileThePushWasOpenIsSentAgain(): void
+    {
+        $id = $this->productId('BRAD-IT-BETA');
+        $this->rename($id, 103);
+        $this->queue($id);
+        $this->whileAPushIsOpen(function () use ($id): void {
+            $this->forget($id);
+        });
+        $this->resetBradSearch();
+        $this->answer(200);
+
+        $this->openGate();
+        $this->checkAndSend();
+
+        $this->assertSame([[$id]], $this->pushedIds());
+    }
+
+    public function testARunKilledWhileItPushesSendsTheProductAgain(): void
+    {
+        $id = $this->productId('BRAD-IT-BETA');
+        $this->rename($id, 104);
+        $this->queue($id);
+        $this->whileAPushIsOpen(static function () use ($id): void {
+        }, true);
+        $this->resetBradSearch();
+        $this->answer(200);
+
+        $this->openGate();
+        $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
+
+        $this->assertSame([[$id]], $this->pushedIds());
+    }
+
+    public function testManyDeletionsWaitUntilTheyAreAcceptedAndALaterOneDoesNot(): void
+    {
+        for ($i = 0; $i < 102; $i++) {
+            $this->db()->exec("INSERT INTO catalog_product_entity (attribute_set_id, type_id, sku)
+                VALUES (4, 'simple', 'CHECK-GONE-$i')");
+        }
+        $last = $this->productId('CHECK-GONE-101');
+        $this->runCli('bradsearch:catalog-check:baseline');
+        $this->withoutTriggers('catalog_product_entity', static function (\PDO $db) use ($last): void {
+            $db->exec("DELETE FROM catalog_product_entity WHERE sku LIKE 'CHECK-GONE-%' AND entity_id <> $last");
+        });
+        $this->checkAndSend();
+        $this->assertSame([], $this->pushedIds());
+        $this->assertSame(['held' => [1]], json_decode((string)$this->flag('bradsearch_catalog_check_notices'), true));
+
+        $this->changeNameWithoutTriggers('BRAD-IT-BETA');
+        $this->withoutTriggers('catalog_product_entity', static function (\PDO $db) use ($last): void {
+            $db->exec("DELETE FROM catalog_product_entity WHERE entity_id = $last");
+        });
+        $this->checkAndSend();
+        $this->assertSame([[$this->productId('BRAD-IT-BETA'), $last]], $this->pushedIds());
+
+        $this->runCli('bradsearch:catalog-check:accept');
+        $this->openGate();
+        $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
+        $this->openGate();
+        $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
+        $this->assertSame(103, count(array_merge(...$this->pushedIds())));
+        $this->assertSame([], json_decode((string)$this->flag('bradsearch_catalog_check_notices'), true));
+    }
+
+    public function testManyCategoriesGoneAreHeldAndOtherChangesAreStillSent(): void
+    {
+        $name = "(SELECT attribute_id FROM eav_attribute WHERE attribute_code = 'name' AND entity_type_id = 3)";
+        for ($i = 0; $i < 110; $i++) {
+            $this->execAll("INSERT INTO catalog_category_entity (attribute_set_id, parent_id, path, position, level,
+                    children_count) VALUES (3, 2, 'check', 0, 2, 0);
+                INSERT INTO catalog_category_entity_varchar (attribute_id, store_id, entity_id, value)
+                    VALUES ($name, 0, LAST_INSERT_ID(), 'check')");
+        }
+        $this->runCli('bradsearch:catalog-check:baseline');
+        $this->db()->exec("DELETE FROM catalog_category_entity WHERE path = 'check'");
+        $this->changeNameWithoutTriggers('BRAD-IT-BETA');
+
+        $this->checkAndSend();
+
+        $this->assertSame([[$this->productId('BRAD-IT-BETA')]], $this->pushedIds());
+        $held = "SELECT COUNT(*) FROM bradsearch_related_fingerprint WHERE hash = 'held'";
+        $this->assertSame('110', (string)$this->db()->query($held)->fetchColumn());
+
+        $this->runCli('bradsearch:catalog-check:accept');
+        $this->checkAndSend();
+        $gone = "SELECT COUNT(*) FROM bradsearch_related_fingerprint WHERE hash IN ('held', 'accepted')";
+        $this->assertSame('0', (string)$this->db()->query($gone)->fetchColumn());
+        $this->assertSame([], json_decode((string)$this->flag('bradsearch_catalog_check_notices'), true));
+    }
+
+    public function testSendModeWithoutABaselineOnlyReports(): void
+    {
+        $this->db()->exec("DELETE FROM flag WHERE flag_code LIKE 'bradsearch%'");
+        $this->db()->exec('DELETE FROM bradsearch_product_state');
+        $this->queue($this->productId('BRAD-IT-ALPHA'));
+
+        $this->checkAndSend();
+
+        $this->assertSame([], $this->pushedIds());
+        $this->assertSame(
+            ['baseline' => [1]],
+            json_decode((string)$this->flag('bradsearch_catalog_check_notices'), true)
+        );
+
+        // It also takes what was queued: the full sync after it covers that.
+        $this->runCli('bradsearch:catalog-check:baseline');
+        $this->checkAndSend();
+        $this->assertSame([], $this->queuedIds());
+        $this->assertSame([], $this->pushedIds());
+    }
+
+    public function testNothingIsSentWhileBradSearchReadsTheWholeCatalog(): void
+    {
+        $this->queue($this->productId('BRAD-IT-BETA'));
+        $page = '{ bradProducts(pageSize: %d) { total_count } }';
+        $headers = ['X-BradSearch-Api-Key' => self::PRIVATE_API_KEY];
+        $this->assertNoGraphQlErrors($this->graphQl(sprintf($page, 1), [], $headers));
+        $this->assertFalse($this->flag('bradsearch_catalog_check_full_sync'), 'only the product count was read');
+
+        $this->assertNoGraphQlErrors($this->graphQl(sprintf($page, 2), [], $headers));
+        $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
+        $this->assertSame([], $this->pushedIds());
+
+        $this->db()->exec("UPDATE flag SET flag_data = flag_data - 300
+            WHERE flag_code = 'bradsearch_catalog_check_full_sync'");
+        $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
+        $this->assertSame([[$this->productId('BRAD-IT-BETA')]], $this->pushedIds());
+    }
+
+    public function testRowsOfADeletedProductAreRemovedAndOneCreatedAgainIsStillFound(): void
+    {
+        $create = "INSERT INTO catalog_product_entity (%sattribute_set_id, type_id, sku) VALUES (%s4, 'simple', 'CHECK-AGAIN')";
+        $this->db()->exec(sprintf($create, '', ''));
+        $id = $this->productId('CHECK-AGAIN');
+        $this->runCli('bradsearch:catalog-check:baseline');
+        $this->db()->exec("DELETE FROM catalog_product_entity WHERE entity_id = $id");
+        $this->checkAndSend();
+        $this->assertSame([[$id]], $this->pushedIds());
+        $this->assertNotNull($this->storedHash($id));
+
+        $this->openGate();
+        $this->checkAndSend();
+        $this->assertNull($this->storedHash($id));
+        $rows = "SELECT COUNT(*) FROM bradsearch_related_fingerprint WHERE type = 'product' AND entity_id = $id";
+        $this->assertSame('0', (string)$this->db()->query($rows)->fetchColumn());
+
+        $this->db()->exec(sprintf($create, 'entity_id, ', "$id, "));
+        $this->openGate();
+        $this->checkAndSend();
+        $this->assertSame([[$id], [$id]], $this->pushedIds());
+    }
+
+    public function testNothingRunsWithTheModeOrTheSyncOff(): void
+    {
+        $this->queue($this->productId('BRAD-IT-BETA'));
+        $this->changeNameWithoutTriggers('BRAD-IT-ALPHA');
+        $before = [$this->storedState(), $this->queuedIds()];
+        $this->setMode('off');
+        $this->checkAndSend();
+        $this->assertSame($before, [$this->storedState(), $this->queuedIds()]);
+
+        $this->setMode('send');
+        $this->runCli('config:set bradsearch_search/sync/enabled 0');
+        try {
+            $this->checkAndSend();
+        } finally {
+            $this->runCli('config:set bradsearch_search/sync/enabled 1');
+        }
+        $this->assertSame($before, [$this->storedState(), $this->queuedIds()]);
+        $this->assertSame([], $this->pushedIds());
+    }
+
+    private function queue(int $productId): void
+    {
+        $this->db()->exec("INSERT INTO bradsearch_catalog_check_queue (store_id, product_id, forced, token)
+            VALUES (1, $productId, 1, 'test')");
+    }
+
+    /**
+     * Run something after the send job has sent its push and before BradSearch answers
+     */
+    private function whileAPushIsOpen(callable $then, bool $kill = false): void
+    {
+        $this->resetBradSearch();
+        $this->answer(200, 5000);
+        $command = 'exec php ' . dirname(__DIR__) . '/bin/run-cron-job.php ' . self::GROUP . ' bradsearch_send_checked_products';
+        $process = proc_open($command, [], $pipes, '/var/www/html');
+        $this->assertIsResource($process);
+        $deadline = microtime(true) + 20;
+        $claimed = "SELECT COUNT(*) FROM bradsearch_product_state WHERE hash LIKE 'sending:%'";
+        while ((int)$this->db()->query($claimed)->fetchColumn() === 0 && microtime(true) < $deadline) {
+            usleep(50000);
+        }
+        usleep(500000);
+        $then();
+        if ($kill) {
+            proc_terminate($process, 9);
+        }
+        $exitCode = proc_close($process);
+        $this->assertSame(!$kill, $exitCode === 0);
+    }
+
+    /**
+     * As FetchRecorder does for a product BradSearch asked for and could not be built
+     */
+    private function forget(int $productId): void
+    {
+        $this->db()->exec("UPDATE bradsearch_product_state SET hash = 'unknown:" . bin2hex(random_bytes(16)) . "'
+            WHERE product_id = $productId AND store_id = 1");
+    }
+
+    /**
+     * A change real-time sync sends at once: a price waits for its index
+     */
+    private function rename(int $productId, int $number): void
+    {
+        $this->db()->exec("UPDATE catalog_product_entity_varchar SET value = 'Name $number'
+            WHERE entity_id = $productId AND store_id = 0 AND attribute_id = (SELECT attribute_id FROM eav_attribute
+                WHERE attribute_code = 'name' AND entity_type_id = 4)");
+    }
+
+    private function storedHash(int $productId): ?string
+    {
+        $hash = $this->db()->query("SELECT hash FROM bradsearch_product_state
+            WHERE product_id = $productId AND store_id = 1")->fetchColumn();
+
+        return $hash === false ? null : (string)$hash;
+    }
+
+    /**
+     * @return int[]
+     */
+    private function catalog(): array
+    {
+        return array_map('intval', $this->db()->query('SELECT entity_id FROM catalog_product_entity ORDER BY entity_id')
+            ->fetchAll(\PDO::FETCH_COLUMN));
+    }
+
+    /**
+     * For customer tax class 3 (Retail Customer) and product tax class 2 (Taxable Goods)
+     */
+    private function taxRate(string $country, int $percent, string $code = 'catalog-check-test', string $postcode = '*'): void
+    {
+        $this->execAll("INSERT INTO tax_calculation_rate (tax_country_id, tax_region_id, tax_postcode, code, rate)
+                VALUES ('$country', 0, '$postcode', '$code', $percent);
+            SET @rate = LAST_INSERT_ID();
+            INSERT INTO tax_calculation_rule (code, priority, position, calculate_subtotal) VALUES ('$code', 0, 0, 0);
+            INSERT INTO tax_calculation (tax_calculation_rate_id, tax_calculation_rule_id, customer_tax_class_id,
+                product_tax_class_id) VALUES (@rate, LAST_INSERT_ID(), 3, 2)");
+    }
+
+    private function answer(int $status, int $delay = 0): void
+    {
+        $this->stubBradSearch([
+            'request' => ['method' => 'POST', 'urlPath' => self::WEBHOOK_PATH],
+            'response' => [
+                'status' => $status,
+                'jsonBody' => ['status' => 'ok'],
+                'fixedDelayMilliseconds' => $delay,
+            ],
+        ]);
+    }
+
+    /**
+     * @return string|false
+     */
+    private function flag(string $code)
+    {
+        return $this->db()->query("SELECT flag_data FROM flag WHERE flag_code = '$code'")->fetchColumn();
+    }
+
+    /**
      * @return string[]
      */
     private function queuedIds(): array
@@ -375,20 +805,12 @@ class CatalogCheckTest extends IntegrationTestCase
     }
 
     /**
-     * As if BradSearch had read the last batch long ago
+     * As if BradSearch had read the last batch long ago, and a failed push had waited for its retry
      */
     private function openGate(): void
     {
-        $this->db()->exec("DELETE FROM flag WHERE flag_code = 'bradsearch_catalog_check_batch'");
-    }
-
-    private function batchReadAt(): ?int
-    {
-        $data = $this->db()->query("SELECT flag_data FROM flag WHERE flag_code = 'bradsearch_catalog_check_batch'")
-            ->fetchColumn();
-        $this->assertIsString($data);
-
-        return json_decode($data, true)['read_at'];
+        $this->db()->exec("DELETE FROM flag
+            WHERE flag_code IN ('bradsearch_catalog_check_batch', 'bradsearch_catalog_check_order')");
     }
 
     private function changeNameWithoutTriggers(string $sku): void

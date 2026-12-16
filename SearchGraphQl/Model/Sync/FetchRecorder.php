@@ -43,6 +43,11 @@ class FetchRecorder
     private array $failures = [];
 
     /**
+     * @var bool Whether the request read a page of the whole catalog
+     */
+    private bool $fullSync = false;
+
+    /**
      * @var ResourceConnection
      */
     private ResourceConnection $resource;
@@ -211,10 +216,12 @@ class FetchRecorder
      * @param array{0: int, 1: int|null}|null $cursor From cursor(), read before the products were loaded
      * @param int $fromId
      * @param int|null $toId Null for the last page
+     * @param bool $fullSync False for a request that only asks how many products there are
      * @return void
      */
-    public function recordRange(int $storeId, ?array $cursor, int $fromId, ?int $toId): void
+    public function recordRange(int $storeId, ?array $cursor, int $fromId, ?int $toId, bool $fullSync = true): void
     {
+        $this->fullSync = $this->fullSync || $fullSync;
         if ($cursor === null) {
             return;
         }
@@ -245,6 +252,7 @@ class FetchRecorder
         $failures = $this->failures;
         $this->fetches = [];
         $this->failures = [];
+        $this->noteReads($fetches);
 
         foreach ($failures as $storeId => $productIds) {
             try {
@@ -262,16 +270,6 @@ class FetchRecorder
         }
 
         foreach ($fetches as [$storeId, $cursor, $productIds, $fromId, $toId]) {
-            try {
-                if ($productIds !== null) {
-                    $this->fetchGate->noteRead($productIds, time());
-                }
-            } catch (\Throwable $e) {
-                $this->logger->error('BradSearch Catalog check: Could not note that a batch was read', [
-                    'store_id' => $storeId,
-                    'error' => $e->getMessage()
-                ]);
-            }
             try {
                 $changed = array_merge(
                     $this->changedAfter($cursor, $productIds, $fromId, $toId),
@@ -298,6 +296,32 @@ class FetchRecorder
                     'error' => $e->getMessage()
                 ]);
             }
+        }
+    }
+
+    /**
+     * Tell the catalog check's gate what BradSearch read
+     *
+     * @param array<int, array{0: int, 1: array{0: int, 1: int|null}, 2: int[]|null, 3: int, 4: int|null}> $fetches
+     * @return void
+     */
+    private function noteReads(array $fetches): void
+    {
+        $fullSync = $this->fullSync;
+        $this->fullSync = false;
+        try {
+            if ($fullSync) {
+                $this->fetchGate->noteFullSyncPage(time());
+            }
+            foreach ($fetches as [$storeId, , $productIds]) {
+                if ($productIds !== null) {
+                    $this->fetchGate->noteRead($storeId, $productIds, time());
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->logger->error('BradSearch Catalog check: Could not note what BradSearch read', [
+                'error' => $e->getMessage()
+            ]);
         }
     }
 

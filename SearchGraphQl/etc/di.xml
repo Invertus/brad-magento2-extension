@@ -76,6 +76,12 @@
         </arguments>
     </type>
 
+    <type name="BradSearch\SearchGraphQl\Model\Sync\CatalogCheckReport">
+        <arguments>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\VirtualLogger</argument>
+        </arguments>
+    </type>
+
     <!-- A price calculator that reads other store-wide settings adds a providers item. -->
     <type name="BradSearch\SearchGraphQl\Model\Sync\StoreWideSettings">
         <arguments>
@@ -89,6 +95,7 @@
         <arguments>
             <argument name="commands" xsi:type="array">
                 <item name="bradsearch_catalog_check_baseline" xsi:type="object">BradSearch\SearchGraphQl\Console\Command\CatalogCheckBaseline\Proxy</item>
+                <item name="bradsearch_catalog_check_accept" xsi:type="object">BradSearch\SearchGraphQl\Console\Command\CatalogCheckAccept\Proxy</item>
             </argument>
         </arguments>
     </type>

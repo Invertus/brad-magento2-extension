@@ -25,6 +25,7 @@ class ProductStateHasher
      * @param int $websiteId Website of the store view, for catalog rule prices
      * @param string $date Today in the store view's timezone (Y-m-d), for catalog rule prices
      * @param int[] $defaultScopeAttributeIds Attributes whose default value is hashed too, even under a store value
+     * @param int $defaultViewId The website's default store view, whose own values of those attributes count too
      * @return string
      * @throws \JsonException
      */
@@ -34,17 +35,26 @@ class ProductStateHasher
         int $storeId,
         int $websiteId,
         string $date,
-        array $defaultScopeAttributeIds = []
+        array $defaultScopeAttributeIds = [],
+        int $defaultViewId = 0
     ): string {
         $values = $state['attributes'][$productId] ?? [];
         $data = [
             'entity' => $state['entity'][$productId] ?? null,
             'attributes' => $this->effectiveAttributes($values, $storeId),
-            'defaults' => $this->defaultValues($values, $defaultScopeAttributeIds),
+            'defaults' => $this->valuesAt(0, $values, $defaultScopeAttributeIds),
             'rule' => $state['rules'][$productId][$websiteId][$date] ?? null,
             'categoryIndex' => $this->sorted($state['categoryIndex'][$productId][$storeId] ?? []),
             'specialActive' => $state['specialActive'][$productId][$storeId] ?? null,
         ];
+
+        $defaultView = $defaultViewId === 0
+            ? []
+            : $this->valuesAt($defaultViewId, $values, $defaultScopeAttributeIds);
+        // Only when there are any, so every other product's hash stays what it was.
+        if ($defaultView !== []) {
+            $data['defaultView'] = $defaultView;
+        }
 
         foreach (self::LIST_PARTS as $part) {
             $data[$part] = $this->sorted($state[$part][$productId] ?? []);
@@ -88,22 +98,23 @@ class ProductStateHasher
     }
 
     /**
-     * Default-scope values of attributes a price calculator reads from the default-scope product.
+     * One store view's own values (0: the default scope's) of attributes a price calculator reads from there.
      *
+     * @param int $storeId
      * @param array<int, array<int, string|null>> $valuesByAttribute attribute id => store id => value hash
      * @param int[] $attributeIds
      * @return array<int, string|null>
      */
-    private function defaultValues(array $valuesByAttribute, array $attributeIds): array
+    private function valuesAt(int $storeId, array $valuesByAttribute, array $attributeIds): array
     {
-        $defaults = [];
+        $found = [];
         foreach ($attributeIds as $attributeId) {
-            if (isset($valuesByAttribute[$attributeId]) && array_key_exists(0, $valuesByAttribute[$attributeId])) {
-                $defaults[$attributeId] = $valuesByAttribute[$attributeId][0];
+            if (array_key_exists($storeId, $valuesByAttribute[$attributeId] ?? [])) {
+                $found[$attributeId] = $valuesByAttribute[$attributeId][$storeId];
             }
         }
-        ksort($defaults);
+        ksort($found);
 
-        return $defaults;
+        return $found;
     }
 }

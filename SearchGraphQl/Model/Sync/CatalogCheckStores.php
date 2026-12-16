@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace BradSearch\SearchGraphQl\Model\Sync;
 
+use BradSearch\SearchGraphQl\Model\Config\Source\CatalogCheckMode;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Store\Model\ScopeInterface;
 use Magento\Store\Model\StoreManagerInterface;
@@ -33,18 +34,26 @@ class CatalogCheckStores
     private WebhookNotifier $webhookNotifier;
 
     /**
+     * @var CatalogCheckBaselines
+     */
+    private CatalogCheckBaselines $baselines;
+
+    /**
      * @param StoreManagerInterface $storeManager
      * @param ScopeConfigInterface $scopeConfig
      * @param WebhookNotifier $webhookNotifier
+     * @param CatalogCheckBaselines $baselines
      */
     public function __construct(
         StoreManagerInterface $storeManager,
         ScopeConfigInterface $scopeConfig,
-        WebhookNotifier $webhookNotifier
+        WebhookNotifier $webhookNotifier,
+        CatalogCheckBaselines $baselines
     ) {
         $this->storeManager = $storeManager;
         $this->scopeConfig = $scopeConfig;
         $this->webhookNotifier = $webhookNotifier;
+        $this->baselines = $baselines;
     }
 
     /**
@@ -75,5 +84,13 @@ class CatalogCheckStores
                 $storeId
             );
         }));
+    }
+
+    /**
+     * @return int[] Store views in send mode whose baseline is done
+     */
+    public function sending(): array
+    {
+        return array_values(array_filter($this->inMode(CatalogCheckMode::SEND), [$this->baselines, 'isDone']));
     }
 }

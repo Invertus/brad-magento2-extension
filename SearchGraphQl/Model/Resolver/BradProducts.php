@@ -181,7 +181,7 @@ class BradProducts implements ResolverInterface
         }
 
         $items = [];
-        $skipped = 0;
+        $skippedIds = [];
         $fetchedIds = [];
         $products = [];
         foreach ($collection as $product) {
@@ -219,7 +219,7 @@ class BradProducts implements ResolverInterface
                 // One product that cannot be priced must not void the other 299 on the page. The
                 // sync reads skipped_count, so the product is accounted for rather than read as a
                 // hole in the enumeration.
-                $skipped++;
+                $skippedIds[] = (int)$entityId;
                 $this->fetchRecorder->recordFailure($storeId, (int)$entityId);
                 $this->logger->error('bradProducts: product left out of the page because it could not be built', [
                     'entity_id' => $entityId,
@@ -238,7 +238,8 @@ class BradProducts implements ResolverInterface
                     $storeId,
                     $syncCursor,
                     $previousLastId ?? 0,
-                    $rangeHasEnd && count($fetchedIds) === $pageSize ? max($fetchedIds) : null
+                    $rangeHasEnd && count($fetchedIds) === $pageSize ? max($fetchedIds) : null,
+                    $pageSize > 1
                 );
             }
         }
@@ -253,7 +254,8 @@ class BradProducts implements ResolverInterface
         return [
             'total_count' => $totalCount,
             'items' => $items,
-            'skipped_count' => $skipped,
+            'skipped_count' => count($skippedIds),
+            'skipped_ids' => $skippedIds,
             'page_info' => [
                 'page_size' => $pageSize,
                 'current_page' => $currentPage,

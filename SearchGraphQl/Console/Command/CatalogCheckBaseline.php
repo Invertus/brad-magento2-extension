@@ -8,6 +8,9 @@ namespace BradSearch\SearchGraphQl\Console\Command;
 
 use BradSearch\SearchGraphQl\Cron\CheckCatalog;
 use BradSearch\SearchGraphQl\Model\Sync\CatalogCheck;
+use BradSearch\SearchGraphQl\Model\Sync\CatalogCheckBaselines;
+use BradSearch\SearchGraphQl\Model\Sync\CatalogCheckNotices;
+use BradSearch\SearchGraphQl\Model\Sync\CatalogCheckQueue;
 use BradSearch\SearchGraphQl\Model\Sync\CatalogCheckStores;
 use BradSearch\SearchGraphQl\Model\Sync\StoreWideSettings;
 use Magento\Framework\Lock\LockManagerInterface;
@@ -16,8 +19,8 @@ use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
 
 /**
- * Run once after an update that changes what is hashed (a new attribute provider changes every product's
- * hash), right before a full sync. Without it the next check and the real-time sync send the whole catalog.
+ * Run before the catalog check may send, and again after an update that changes what is hashed (a new attribute
+ * provider changes every product's hash), each time right before a full sync.
  */
 class CatalogCheckBaseline extends Command
 {
@@ -37,6 +40,21 @@ class CatalogCheckBaseline extends Command
     private StoreWideSettings $settings;
 
     /**
+     * @var CatalogCheckBaselines
+     */
+    private CatalogCheckBaselines $baselines;
+
+    /**
+     * @var CatalogCheckQueue
+     */
+    private CatalogCheckQueue $queue;
+
+    /**
+     * @var CatalogCheckNotices
+     */
+    private CatalogCheckNotices $notices;
+
+    /**
      * @var LockManagerInterface
      */
     private LockManagerInterface $lockManager;
@@ -45,17 +63,26 @@ class CatalogCheckBaseline extends Command
      * @param CatalogCheckStores $stores
      * @param CatalogCheck $check
      * @param StoreWideSettings $settings
+     * @param CatalogCheckBaselines $baselines
+     * @param CatalogCheckQueue $queue
+     * @param CatalogCheckNotices $notices
      * @param LockManagerInterface $lockManager
      */
     public function __construct(
         CatalogCheckStores $stores,
         CatalogCheck $check,
         StoreWideSettings $settings,
+        CatalogCheckBaselines $baselines,
+        CatalogCheckQueue $queue,
+        CatalogCheckNotices $notices,
         LockManagerInterface $lockManager
     ) {
         $this->stores = $stores;
         $this->check = $check;
         $this->settings = $settings;
+        $this->baselines = $baselines;
+        $this->queue = $queue;
+        $this->notices = $notices;
         $this->lockManager = $lockManager;
         parent::__construct();
     }
@@ -82,6 +109,7 @@ class CatalogCheckBaseline extends Command
         try {
             $failed = 0;
             $storeIds = $this->stores->syncEnabled();
+            array_map([$this->baselines, 'started'], $storeIds);
             $settings = array_map([$this->settings, 'current'], array_combine($storeIds, $storeIds));
             foreach ($this->check->baseline($storeIds) as $storeId => $count) {
                 $this->settings->remember($storeId, $settings[$storeId]);
@@ -92,12 +120,27 @@ class CatalogCheckBaseline extends Command
                     $count['checked'],
                     $count['failed']
                 ));
+                if ($count['failed'] === 0) {
+                    // The full sync brings what was still waiting to be sent.
+                    $output->writeln(sprintf(
+                        'Store view %d: %d waiting products removed, the full sync covers them',
+                        $storeId,
+                        $this->queue->clear($storeId)
+                    ));
+                    $this->baselines->done($storeId);
+                    $this->notices->settle(CatalogCheckNotices::BASELINE, [$storeId]);
+                    $this->notices->settle(CatalogCheckNotices::HELD, [$storeId]);
+                }
             }
         } finally {
             $this->lockManager->unlock(CheckCatalog::LOCK);
         }
-        $output->writeln('Now run a full sync in BradSearch: changes made before this were not sent.');
+        if ($failed > 0) {
+            $output->writeln('<error>Not complete, see var/log/bradsearch.log. Run it again.</error>');
+            return 1;
+        }
+        $output->writeln('<comment>Now run a full sync in BradSearch: changes made before this were not sent.</comment>');
 
-        return $failed === 0 ? 0 : 1;
+        return 0;
     }
 }

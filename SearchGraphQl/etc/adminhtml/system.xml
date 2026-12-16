@@ -71,7 +71,7 @@
                        showInDefault="1" showInWebsite="1" showInStore="1">
                     <label>Nightly Catalog Check</label>
                     <source_model>BradSearch\SearchGraphQl\Model\Config\Source\CatalogCheckMode</source_model>
-                    <comment>Compares the whole catalog with what was last sent to BradSearch. "Report only" writes the differences it finds to var/log/bradsearch.log</comment>
+                    <comment>Compares the whole catalog with what was last sent to BradSearch. "Report only" lists the differences in var/log/bradsearch_catalog_check.csv. Before "Send changed products" run "bin/magento bradsearch:catalog-check:baseline" and right after it a full sync in BradSearch: without a baseline nothing is sent.</comment>
                 </field>
             </group>
             <group id="private_endpoint" translate="label" type="text" sortOrder="30"

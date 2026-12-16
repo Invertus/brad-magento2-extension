@@ -7,15 +7,21 @@ declare(strict_types=1);
 namespace BradSearch\SearchGraphQl\Model\Sync;
 
 use BradSearch\SearchGraphQl\Api\StoreWideSettingsProviderInterface;
+use Magento\Customer\Api\GroupManagementInterface;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Store\Model\ScopeInterface;
 use Magento\Store\Model\Store;
 use Magento\Store\Model\StoreManagerInterface;
+use Magento\Tax\Model\Calculation;
 
 /**
  * Magento's own settings behind every product bradProducts returns: tax and currency rates, the parts of a
  * product and an image URL, the locale values are formatted in and which products are listed.
+ *
+ * Of the tax and currency tables only the rates this store view calculates with count, so a rate of another
+ * country or currency does not send the whole catalog. Magento works them out itself, from the shipping origin,
+ * the default address, the customer groups' tax classes and the rules.
  */
 class MagentoStoreSettings implements StoreWideSettingsProviderInterface
 {
@@ -37,6 +43,9 @@ class MagentoStoreSettings implements StoreWideSettingsProviderInterface
         'currency/options/customsymbol',
         'catalog/price/scope',
         'tax/weee/enable',
+        'tax/weee/display_list',
+        'tax/weee/display',
+        'tax/weee/apply_vat',
         'web/unsecure/base_url',
         'web/unsecure/base_link_url',
         'web/unsecure/base_media_url',
@@ -55,19 +64,6 @@ class MagentoStoreSettings implements StoreWideSettingsProviderInterface
         'cataloginventory/options/show_out_of_stock',
     ];
 
-    private const TABLES = [
-        'tax_calculation_rate' => [
-            'tax_calculation_rate_id', 'tax_country_id', 'tax_region_id', 'tax_postcode',
-            'rate', 'zip_is_range', 'zip_from', 'zip_to',
-        ],
-        'tax_calculation_rule' => ['tax_calculation_rule_id', 'priority', 'calculate_subtotal'],
-        'tax_calculation' => [
-            'tax_calculation_rate_id', 'tax_calculation_rule_id', 'customer_tax_class_id', 'product_tax_class_id',
-        ],
-        'directory_currency_rate' => ['currency_from', 'currency_to', 'rate'],
-        'tax_class' => ['class_id', 'class_name'],
-    ];
-
     /**
      * @var ScopeConfigInterface
      */
@@ -84,18 +80,34 @@ class MagentoStoreSettings implements StoreWideSettingsProviderInterface
     private StoreManagerInterface $storeManager;
 
     /**
+     * @var Calculation
+     */
+    private Calculation $taxCalculation;
+
+    /**
+     * @var GroupManagementInterface
+     */
+    private GroupManagementInterface $customerGroups;
+
+    /**
      * @param ScopeConfigInterface $scopeConfig
      * @param ResourceConnection $resource
      * @param StoreManagerInterface $storeManager
+     * @param Calculation $taxCalculation
+     * @param GroupManagementInterface $customerGroups
      */
     public function __construct(
         ScopeConfigInterface $scopeConfig,
         ResourceConnection $resource,
-        StoreManagerInterface $storeManager
+        StoreManagerInterface $storeManager,
+        Calculation $taxCalculation,
+        GroupManagementInterface $customerGroups
     ) {
         $this->scopeConfig = $scopeConfig;
         $this->resource = $resource;
         $this->storeManager = $storeManager;
+        $this->taxCalculation = $taxCalculation;
+        $this->customerGroups = $customerGroups;
     }
 
     /**
@@ -123,13 +135,60 @@ class MagentoStoreSettings implements StoreWideSettingsProviderInterface
             }
         }
 
-        $connection = $this->resource->getConnection();
-        foreach (self::TABLES as $table => $columns) {
-            $settings[$table] = $connection->fetchAll(
-                $connection->select()->from($this->resource->getTableName($table), $columns)->order($columns)
-            );
-        }
+        $settings['tax'] = $this->taxRates($storeId);
+        $base = (string)$store->getBaseCurrencyCode();
+        $display = (string)$store->getDefaultCurrencyCode();
+        $settings['currency'] = [$base, $display, $base === $display ? null : $this->currencyRate($base, $display)];
 
         return $settings;
+    }
+
+    /**
+     * @param int $storeId
+     * @return array<string, array{name: string, rates: float[]}> Product tax class => what it is called and the
+     *         rates a guest pays and the price includes
+     */
+    private function taxRates(int $storeId): array
+    {
+        $guest = $this->taxCalculation->getRateRequest(null, null, null, $storeId);
+        // The default group's class is set here: the calculation keeps the first store view's for all of them.
+        /** @psalm-suppress InvalidArgument Magento's own callers pass false too */
+        $origin = $this->taxCalculation->getRateRequest(false, false, false, $storeId)
+            ->setCustomerClassId($this->customerGroups->getDefaultGroup($storeId)->getTaxClassId());
+
+        $connection = $this->resource->getConnection();
+        $classes = $connection->fetchPairs(
+            $connection->select()
+                ->from($this->resource->getTableName('tax_class'), ['class_id', 'class_name'])
+                ->where('class_type = ?', 'PRODUCT')
+                ->order('class_id')
+        );
+        $rates = [];
+        foreach ($classes as $classId => $name) {
+            $rates['class ' . $classId] = ['name' => (string)$name, 'rates' => [
+                (float)$this->taxCalculation->getRate($guest->setProductClassId($classId)),
+                (float)$this->taxCalculation->getRate($origin->setProductClassId($classId)),
+            ]];
+        }
+
+        return $rates;
+    }
+
+    /**
+     * @param string $from
+     * @param string $to
+     * @return string|null Null without one
+     */
+    private function currencyRate(string $from, string $to): ?string
+    {
+        $connection = $this->resource->getConnection();
+        $rate = $connection->fetchOne(
+            $connection->select()
+                ->from($this->resource->getTableName('directory_currency_rate'), ['rate'])
+                ->where('currency_from = ?', $from)
+                ->where('currency_to = ?', $to)
+        );
+
+        return $rate === false ? null : (string)$rate;
     }
 }
