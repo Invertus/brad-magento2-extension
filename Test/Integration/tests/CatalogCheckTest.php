@@ -55,6 +55,7 @@ class CatalogCheckTest extends IntegrationTestCase
         $this->db()->exec('DELETE FROM catalog_product_entity_tier_price');
         $this->db()->exec("DELETE FROM url_rewrite WHERE request_path IN ('check-old', 'check-other')");
         $this->db()->exec("UPDATE eav_attribute SET frontend_input = 'text' WHERE attribute_code = 'meta_title'");
+        $this->db()->exec("DELETE FROM catalog_category_entity_varchar WHERE value LIKE 'check-category%'");
         $this->db()->exec("DELETE FROM eav_attribute_option WHERE option_id IN
             (SELECT option_id FROM eav_attribute_option_value WHERE value LIKE 'check-%')");
     }
@@ -240,6 +241,13 @@ class CatalogCheckTest extends IntegrationTestCase
                     visibility) VALUES (2, {id}, 0, 1, 1, 4) ON DUPLICATE KEY UPDATE position = 0',
                 "UPDATE catalog_category_entity_varchar SET value = CONCAT(value, ' new')
                     WHERE entity_id = 2 AND attribute_id = $categoryName",
+            ],
+            'category renamed in the store view' => [
+                "INSERT INTO catalog_category_product_index_store1 (category_id, product_id, position, is_parent, store_id,
+                    visibility) VALUES (2, {id}, 0, 1, 1, 4) ON DUPLICATE KEY UPDATE position = 0;
+                REPLACE INTO catalog_category_entity_varchar (attribute_id, store_id, entity_id, value)
+                    VALUES ($categoryName, 1, 2, 'check-category')",
+                "UPDATE catalog_category_entity_varchar SET value = 'check-category renamed' WHERE value = 'check-category'",
             ],
             'option renamed' => [
                 "INSERT INTO eav_attribute_option (attribute_id, sort_order) VALUES ({$attribute('manufacturer')}, 0);

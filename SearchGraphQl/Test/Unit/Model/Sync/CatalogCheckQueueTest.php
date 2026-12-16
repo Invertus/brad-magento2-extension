@@ -90,6 +90,61 @@ class CatalogCheckQueueTest extends TestCase
     }
 
     /**
+     * A run would pick the store view again and again and find nothing to send.
+     */
+    public function testAStoreViewWithOnlyHeldDeletionsIsNotWaiting(): void
+    {
+        $select = $this->createMock(Select::class);
+        foreach (['from', 'limit'] as $method) {
+            $select->method($method)->willReturnSelf();
+        }
+        $wheres = [];
+        $select->method('where')->willReturnCallback(
+            static function (string $where, $value) use ($select, &$wheres): Select {
+                $wheres[$where] = $value;
+                return $select;
+            }
+        );
+        $this->connection->method('select')->willReturn($select);
+        $this->connection->method('fetchOne')->willReturnOnConsecutiveCalls(false, '10');
+
+        $this->assertSame([2], $this->queue()->waiting([1, 2]));
+        $this->assertSame([0, 2], $wheres['deletion IN (?)'], 'not the held ones');
+    }
+
+    /**
+     * Two store views can share a webhook while only one of them holds the deletion.
+     */
+    public function testAHeldDeletionOfAnotherStoreViewIsNotReturnedWithTheProduct(): void
+    {
+        $wheres = [];
+        $this->connection->method('select')->willReturnCallback(function () use (&$wheres): Select {
+            $wheres = [];
+            $select = $this->createMock(Select::class);
+            foreach (['from', 'order', 'limit'] as $method) {
+                $select->method($method)->willReturnSelf();
+            }
+            $select->method('where')->willReturnCallback(
+                static function (string $where, $value) use ($select, &$wheres): Select {
+                    $wheres[$where] = $value;
+                    return $select;
+                }
+            );
+            return $select;
+        });
+        $this->connection->method('fetchCol')->willReturn(['10']);
+        $this->connection->expects($this->once())->method('fetchAll')->willReturnCallback(
+            function () use (&$wheres): array {
+                $this->assertSame([1, 2], $wheres['store_id IN (?)']);
+                $this->assertSame([0, 2], $wheres['deletion IN (?)'], 'not the held ones');
+                return [['store_id' => '1', 'product_id' => '10', 'forced' => '0', 'token' => 't']];
+            }
+        );
+
+        $this->assertSame([1 => [10 => ['forced' => false, 'token' => 't']]], $this->queue()->next(1, 0, [1, 2], 100));
+    }
+
+    /**
      * Products that are queued again every night must not keep the ones behind them waiting.
      */
     public function testGoesOnAfterTheLastProductAndFromTheStartWhenThereIsNone(): void
