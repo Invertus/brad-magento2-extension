@@ -116,6 +116,27 @@ class BradProductsResolveTest extends TestCase
     }
 
     /**
+     * Before they are built: FetchRecorder compares them again when the request ends.
+     */
+    public function testNamedProductsAreComparedAlsoWhenTheyAreNotReturned(): void
+    {
+        $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
+        $compared = false;
+        $this->fetchRecorder->expects($this->once())->method('compare')->with(1, [5, 6])->willReturnCallback(
+            static function () use (&$compared): void {
+                $compared = true;
+            }
+        );
+        $this->priceCalculator->method('calculate')->willReturnCallback(function () use (&$compared) {
+            $this->assertTrue($compared);
+            return null;
+        });
+        $this->collectionYields([$this->product(5)]);
+
+        $this->resolve(['filter' => ['entity_id' => ['in' => ['5', '6']]], 'pageSize' => 300, 'currentPage' => 0]);
+    }
+
+    /**
      * brad-app asks for one product to learn how many there are. That is not a full sync.
      */
     public function testAPageOfOneProductIsNotAFullSync(): void
