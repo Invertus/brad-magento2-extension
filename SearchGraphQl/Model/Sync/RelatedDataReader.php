@@ -9,6 +9,7 @@ namespace BradSearch\SearchGraphQl\Model\Sync;
 use Magento\Catalog\Model\Indexer\Category\Product\TableMaintainer;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\DB\Adapter\AdapterInterface;
+use Magento\Framework\DB\Select;
 use Magento\Framework\DB\Sql\Expression;
 
 /**
@@ -139,7 +140,7 @@ class RelatedDataReader
                 'redirect_type = ?' => 0,
             ]);
             foreach ($productIds as $productId) {
-                $hashes[$storeId][$productId] = hash(
+                $hashes[$storeId][$productId] = (string)hash(
                     'md5',
                     json_encode([$urls[$productId] ?? [], $shared[$productId] ?? []], JSON_THROW_ON_ERROR)
                 );
@@ -359,10 +360,10 @@ class RelatedDataReader
     }
 
     /**
-     * @param \Magento\Framework\DB\Select $select Of id and hash
+     * @param Select $select Of id and hash
      * @return array<int, string>
      */
-    private function hashes(\Magento\Framework\DB\Select $select): array
+    private function hashes(Select $select): array
     {
         return array_map('strval', $this->connection()->fetchPairs($select));
     }

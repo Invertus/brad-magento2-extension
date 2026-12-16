@@ -10,6 +10,7 @@ use BradSearch\SearchGraphQl\Api\StoreWideSettingsProviderInterface;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Store\Model\ScopeInterface;
+use Magento\Store\Model\Store;
 use Magento\Store\Model\StoreManagerInterface;
 
 /**
@@ -108,6 +109,7 @@ class MagentoStoreSettings implements StoreWideSettingsProviderInterface
         }
 
         // A PWA URL shared with the website's default store view is built from that view's base URL, see FullUrl.
+        /** @var Store $store */
         $store = $this->storeManager->getStore($storeId);
         $settings['store_code'] = $store->getCode();
         $defaultStore = $store->getWebsite()->getDefaultStore();
