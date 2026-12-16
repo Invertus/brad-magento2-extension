@@ -255,12 +255,12 @@ class CatalogCheckTest extends TestCase
 
     public function testMostNamesGoneStopsTheCheck(): void
     {
-        $this->storedNames['option'] = [1 => 'a', 2 => 'b', 3 => 'c'];
-        $this->names['option'] = [1 => 'a'];
+        $this->storedNames['option'] = array_fill(1, 150, 'a');
+        $this->names['option'] = array_fill(1, 49, 'a');
         $check = $this->check([10], [1 => [10]]);
         $this->filter->expects($this->never())->method('filter');
 
-        $this->expectExceptionMessage('Only 1 of 3 known option entries were read');
+        $this->expectExceptionMessage('Only 49 of 150 known option entries were read');
         $check->check([1], [1], []);
     }
 

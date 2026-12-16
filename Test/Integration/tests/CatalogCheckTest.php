@@ -32,6 +32,9 @@ class CatalogCheckTest extends IntegrationTestCase
     {
         $this->setMode('off');
         $this->db()->exec("DELETE FROM tax_calculation_rate WHERE code = 'catalog-check-test'");
+        $this->db()->exec('DELETE FROM catalog_product_entity_tier_price');
+        $this->db()->exec("DELETE FROM eav_attribute_option WHERE option_id IN
+            (SELECT option_id FROM eav_attribute_option_value WHERE value LIKE 'check-%')");
     }
 
     public function testAnUnchangedCatalogSendsNothing(): void
@@ -295,7 +298,7 @@ class CatalogCheckTest extends IntegrationTestCase
     {
         $id = $this->productId('BRAD-IT-BETA');
         $this->runCronJob('default', 'bradsearch_sync_changed_products');
-        $this->db()->exec("UPDATE catalog_product_entity_varchar SET value = 'In between " . uniqid() . "'
+        $this->db()->exec("UPDATE catalog_product_entity_varchar SET value = CONCAT(value, ' " . uniqid() . "')
             WHERE entity_id = $id AND store_id = 0 AND attribute_id = (SELECT attribute_id FROM eav_attribute
                 WHERE attribute_code = 'name' AND entity_type_id = 4)");
         $this->runCronJob(self::GROUP, 'bradsearch_check_catalog');

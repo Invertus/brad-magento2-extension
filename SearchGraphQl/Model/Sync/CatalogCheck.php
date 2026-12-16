@@ -296,7 +296,7 @@ class CatalogCheck
         foreach (RelatedDataReader::NAMES as $type) {
             $current = $this->relatedData->names($type, $storeId);
             $stored = $this->fingerprints->stored($storeId, $type);
-            if (count($current) < count($stored) / 2) {
+            if (count(array_diff_key($stored, $current)) > max(self::MAX_DELETED_MINIMUM, count($stored) / 2)) {
                 throw new \RuntimeException(sprintf(
                     'Only %d of %d known %s entries were read for store view %d. If they really were deleted, run '
                     . 'bradsearch:catalog-check:baseline and a full sync',

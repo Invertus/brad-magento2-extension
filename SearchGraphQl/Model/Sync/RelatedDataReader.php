@@ -96,11 +96,15 @@ class RelatedDataReader
         }
         if ($type === self::CATEGORY) {
             $connection = $this->connection();
+            $table = $this->categoryIndexTables->getMainTable($storeId);
+            if (!$connection->isTableExists($table)) {
+                return [];
+            }
 
             return array_map('intval', $connection->fetchCol(
                 $connection->select()
                     ->distinct()
-                    ->from($this->categoryIndexTables->getMainTable($storeId), ['product_id'])
+                    ->from($table, ['product_id'])
                     ->where('product_id IN (?)', $productIds)
                     ->where('category_id IN (?)', $ids)
             ));
