@@ -12,6 +12,7 @@ use BradSearch\SearchGraphQl\Model\Sync\CatalogCheckStores;
 use BradSearch\SearchGraphQl\Model\Sync\ChangeFilter;
 use BradSearch\SearchGraphQl\Model\Sync\FetchGate;
 use BradSearch\SearchGraphQl\Model\Sync\WebhookNotifier;
+use Magento\Framework\Lock\LockManagerInterface;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -20,6 +21,8 @@ use Psr\Log\LoggerInterface;
  */
 class SendCheckedProducts
 {
+    private const LOCK = 'bradsearch_catalog_check_send';
+
     private const BATCH_SIZE = 100;
 
     /**
@@ -53,6 +56,11 @@ class SendCheckedProducts
     private FetchGate $gate;
 
     /**
+     * @var LockManagerInterface
+     */
+    private LockManagerInterface $lockManager;
+
+    /**
      * @var LoggerInterface
      */
     private LoggerInterface $logger;
@@ -68,6 +76,7 @@ class SendCheckedProducts
      * @param ChangeFilter $changeFilter
      * @param WebhookNotifier $webhookNotifier
      * @param FetchGate $gate
+     * @param LockManagerInterface $lockManager
      * @param LoggerInterface $logger
      * @param int $runSeconds
      */
@@ -77,6 +86,7 @@ class SendCheckedProducts
         ChangeFilter $changeFilter,
         WebhookNotifier $webhookNotifier,
         FetchGate $gate,
+        LockManagerInterface $lockManager,
         LoggerInterface $logger,
         int $runSeconds = self::RUN_SECONDS
     ) {
@@ -85,6 +95,7 @@ class SendCheckedProducts
         $this->changeFilter = $changeFilter;
         $this->webhookNotifier = $webhookNotifier;
         $this->gate = $gate;
+        $this->lockManager = $lockManager;
         $this->logger = $logger;
         $this->runSeconds = $runSeconds;
     }
@@ -94,6 +105,10 @@ class SendCheckedProducts
      */
     public function execute(): void
     {
+        if (!$this->lockManager->lock(self::LOCK, 0)) {
+            return;
+        }
+
         try {
             $storeIds = $this->stores->inMode(CatalogCheckMode::SEND);
             $end = time() + $this->runSeconds;
@@ -110,6 +125,8 @@ class SendCheckedProducts
             }
         } catch (\Throwable $e) {
             $this->logger->error('BradSearch Catalog check: Sending failed, will retry', ['error' => $e->getMessage()]);
+        } finally {
+            $this->lockManager->unlock(self::LOCK);
         }
     }
 
@@ -127,27 +144,19 @@ class SendCheckedProducts
             return $this->webhookNotifier->destination($id) === $destination;
         }));
         $next = $this->queue->next($storeId, $storeIds, self::BATCH_SIZE);
-        $queued = array_keys($next[$storeId] ?? []);
+        $tokens = array_values(array_unique(array_merge([], ...array_map(static function (array $marks): array {
+            return array_column($marks, 'token');
+        }, array_values($next)))));
 
-        try {
-            // Hashed again: real-time sync may have sent some of them since the check.
-            $filtered = $this->changeFilter->filter(
-                array_map('array_keys', $next),
-                array_map(static function (array $products): array {
-                    return array_keys(array_filter($products));
-                }, $next)
-            );
-        } catch (\Throwable $e) {
-            // Dropped, so one broken batch does not block the queue. The next check finds them again.
-            $this->logger->error('BradSearch Catalog check: A batch could not be compared, skipping it', [
-                'store_id' => $storeId,
-                'from_id' => min($queued),
-                'to_id' => max($queued),
-                'error' => $e->getMessage()
-            ]);
-            $this->queue->remove($storeIds, $queued);
-            return true;
-        }
+        // Hashed again: real-time sync may have sent some of them since the check.
+        $filtered = $this->changeFilter->filter(
+            array_map('array_keys', $next),
+            array_map(static function (array $marks): array {
+                return array_keys(array_filter($marks, static function (array $mark): bool {
+                    return $mark['forced'];
+                }));
+            }, $next)
+        );
 
         $productIds = array_values(array_unique(array_merge([], ...array_column($filtered, 'changed'))));
         if (!empty($productIds)) {
@@ -160,7 +169,7 @@ class SendCheckedProducts
                 $this->changeFilter->store($result['hashes'], $id);
             }
         }
-        $this->queue->remove($storeIds, $queued);
+        $this->queue->remove($storeIds, array_keys($next[$storeId]), $tokens);
 
         return true;
     }

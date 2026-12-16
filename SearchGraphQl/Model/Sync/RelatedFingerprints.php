@@ -1,0 +1,125 @@
+<?php
+/**
+ * Copyright (c) BradSearch. All rights reserved.
+ */
+declare(strict_types=1);
+
+namespace BradSearch\SearchGraphQl\Model\Sync;
+
+use Magento\Framework\App\ResourceConnection;
+use Magento\Framework\FlagManager;
+
+/**
+ * What the catalog check last handled of the data RelatedDataReader reads, per store view.
+ *
+ * Until a store view has had one complete check its missing fingerprints are only stored: there is nothing to
+ * compare them with. After that a missing one counts as changed, because it can belong to a category or an
+ * option that was created, sent and then renamed since the last check.
+ */
+class RelatedFingerprints
+{
+    public const PRODUCT = 'product';
+
+    private const TABLE = 'bradsearch_related_fingerprint';
+
+    private const FLAG_PREFIX = 'bradsearch_related_seen_';
+
+    private const BATCH_SIZE = 1000;
+
+    /**
+     * @var ResourceConnection
+     */
+    private ResourceConnection $resource;
+
+    /**
+     * @var FlagManager
+     */
+    private FlagManager $flagManager;
+
+    /**
+     * @param ResourceConnection $resource
+     * @param FlagManager $flagManager
+     */
+    public function __construct(ResourceConnection $resource, FlagManager $flagManager)
+    {
+        $this->resource = $resource;
+        $this->flagManager = $flagManager;
+    }
+
+    /**
+     * @param int $storeId
+     * @return bool Whether this store view has had a complete check
+     */
+    public function isSeen(int $storeId): bool
+    {
+        return (bool)$this->flagManager->getFlagData(self::FLAG_PREFIX . $storeId);
+    }
+
+    /**
+     * @param int $storeId
+     * @return void
+     */
+    public function markSeen(int $storeId): void
+    {
+        $this->flagManager->saveFlag(self::FLAG_PREFIX . $storeId, true);
+    }
+
+    /**
+     * @param int $storeId
+     * @param string $type
+     * @param int[]|null $ids Null for all of the type
+     * @return array<int, string> id => hash
+     */
+    public function stored(int $storeId, string $type, ?array $ids = null): array
+    {
+        $connection = $this->resource->getConnection();
+        $select = $connection->select()
+            ->from($this->table(), ['entity_id', 'hash'])
+            ->where('store_id = ?', $storeId)
+            ->where('type = ?', $type);
+        if ($ids !== null) {
+            $select->where('entity_id IN (?)', $ids);
+        }
+
+        return array_map('strval', $connection->fetchPairs($select));
+    }
+
+    /**
+     * @param int $storeId
+     * @param string $type
+     * @param array<int, string|null> $hashes id => hash, null for one that no longer exists
+     * @return void
+     */
+    public function save(int $storeId, string $type, array $hashes): void
+    {
+        $connection = $this->resource->getConnection();
+        foreach (array_chunk($hashes, self::BATCH_SIZE, true) as $batch) {
+            $rows = [];
+            $gone = [];
+            foreach ($batch as $id => $hash) {
+                if ($hash === null) {
+                    $gone[] = $id;
+                } else {
+                    $rows[] = ['store_id' => $storeId, 'type' => $type, 'entity_id' => $id, 'hash' => $hash];
+                }
+            }
+            if (!empty($rows)) {
+                $connection->insertOnDuplicate($this->table(), $rows, ['hash']);
+            }
+            if (!empty($gone)) {
+                $connection->delete(
+                    $this->table(),
+                    ['store_id = ?' => $storeId, 'type = ?' => $type, 'entity_id IN (?)' => $gone]
+                );
+            }
+        }
+    }
+
+    /**
+     * @return string
+     */
+    private function table(): string
+    {
+        return $this->resource->getTableName(self::TABLE);
+    }
+}

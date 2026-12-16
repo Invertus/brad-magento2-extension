@@ -80,4 +80,36 @@ class SyncCronTest extends IntegrationTestCase
     {
         return $this->bradSearchRequests(['method' => 'POST', 'urlPath' => self::WEBHOOK_PATH]);
     }
+
+    /**
+     * A bundle, grouped or configurable product's price comes from its children
+     */
+    public function testAChildsPriceChangeAlsoSendsItsParent(): void
+    {
+        $child = $this->productId('BRAD-IT-BETA');
+        $parent = $this->productId('BRAD-IT-GAMMA');
+        $this->runCronJob('default', 'bradsearch_sync_changed_products');
+        $this->db()->exec("INSERT INTO catalog_product_relation (parent_id, child_id) VALUES ($parent, $child)");
+        try {
+            // Both have a stored hash, as after any earlier push.
+            exec('cd /var/www/html && bin/magento bradsearch:catalog-check:baseline', $output, $exitCode);
+            $this->assertSame(0, $exitCode);
+            $this->runCronJob('default', 'bradsearch_sync_changed_products');
+            $this->clearBradSearchJournal();
+
+            $this->db()->exec("UPDATE catalog_product_entity_decimal SET value = value + 1
+                WHERE entity_id = $child AND attribute_id = (SELECT attribute_id FROM eav_attribute
+                    WHERE attribute_code = 'price' AND entity_type_id = 4)");
+            $this->runCronJob('default', 'bradsearch_sync_changed_products');
+            $this->runCronJob('default', 'bradsearch_sync_changed_products');
+            $this->runCronJob('default', 'bradsearch_sync_changed_products');
+
+            $pushed = array_map(static function (array $request): array {
+                return json_decode($request['body'], true)['product_ids'];
+            }, $this->bradSearchRequests(['method' => 'POST', 'urlPath' => self::WEBHOOK_PATH]));
+            $this->assertSame([[$child], [$parent]], $pushed);
+        } finally {
+            $this->db()->exec("DELETE FROM catalog_product_relation WHERE parent_id = $parent AND child_id = $child");
+        }
+    }
 }

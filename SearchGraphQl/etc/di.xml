@@ -57,7 +57,7 @@
     </type>
 
     <!-- Nightly catalog check: finds what the changelogs missed and sends it in small batches -->
-    <!-- Not the DebugLogger: the nightly result is one line per store view and must be there without debug logging. -->
+    <!-- Not the DebugLogger: the nightly result must be in the log without debug logging. -->
     <type name="BradSearch\SearchGraphQl\Cron\CheckCatalog">
         <arguments>
             <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\VirtualLogger</argument>
@@ -72,7 +72,7 @@
 
     <type name="BradSearch\SearchGraphQl\Model\Sync\CatalogCheck">
         <arguments>
-            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\DebugLogger</argument>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\VirtualLogger</argument>
         </arguments>
     </type>
 
@@ -80,7 +80,7 @@
     <type name="BradSearch\SearchGraphQl\Model\Sync\StoreWideSettings">
         <arguments>
             <argument name="providers" xsi:type="array">
-                <item name="magento_prices" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\MagentoPriceSettings</item>
+                <item name="magento" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\MagentoStoreSettings</item>
             </argument>
         </arguments>
     </type>

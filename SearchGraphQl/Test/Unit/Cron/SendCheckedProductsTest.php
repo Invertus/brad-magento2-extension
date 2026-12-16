@@ -12,6 +12,7 @@ use BradSearch\SearchGraphQl\Model\Sync\CatalogCheckStores;
 use BradSearch\SearchGraphQl\Model\Sync\ChangeFilter;
 use BradSearch\SearchGraphQl\Model\Sync\FetchGate;
 use BradSearch\SearchGraphQl\Model\Sync\WebhookNotifier;
+use Magento\Framework\Lock\LockManagerInterface;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
@@ -30,6 +31,8 @@ class SendCheckedProductsTest extends TestCase
     /** @var FetchGate&MockObject */
     private $gate;
 
+    private bool $locked = false;
+
     protected function setUp(): void
     {
         $this->queue = $this->createMock(CatalogCheckQueue::class);
@@ -47,7 +50,7 @@ class SendCheckedProductsTest extends TestCase
         $this->gate->method('isOpen')->willReturn(true);
         $this->queue->method('firstStore')->willReturnOnConsecutiveCalls(1, null);
         $this->queue->expects($this->once())->method('next')->with(1, [1, 2], 100)
-            ->willReturn([1 => [10 => false, 11 => true], 2 => [10 => false]]);
+            ->willReturn([1 => [10 => $this->mark('t1'), 11 => $this->mark('t2', true)], 2 => [10 => $this->mark('t3')]]);
         $this->filter->expects($this->once())->method('filter')
             ->with([1 => [10, 11], 2 => [10]], [1 => [11], 2 => []])
             ->willReturn([
@@ -60,7 +63,7 @@ class SendCheckedProductsTest extends TestCase
         $this->filter->method('store')->willReturnCallback(static function (array $hashes, int $id) use (&$stored): void {
             $stored[$id] = $hashes;
         });
-        $this->queue->expects($this->once())->method('remove')->with([1, 2], [10, 11]);
+        $this->queue->expects($this->once())->method('remove')->with([1, 2], [10, 11], ['t1', 't2', 't3']);
 
         $this->send();
 
@@ -81,11 +84,11 @@ class SendCheckedProductsTest extends TestCase
     {
         $this->gate->method('isOpen')->willReturn(true);
         $this->queue->method('firstStore')->willReturnOnConsecutiveCalls(3, null);
-        $this->queue->method('next')->willReturn([3 => [10 => false]]);
+        $this->queue->method('next')->willReturn([3 => [10 => $this->mark('t')]]);
         $this->filter->method('filter')->willReturn([3 => ['changed' => [], 'hashes' => []]]);
         $this->gate->expects($this->never())->method('close');
         $this->notifier->expects($this->never())->method('notify');
-        $this->queue->expects($this->once())->method('remove')->with([3], [10]);
+        $this->queue->expects($this->once())->method('remove')->with([3], [10], ['t']);
 
         $this->send(5);
     }
@@ -94,7 +97,7 @@ class SendCheckedProductsTest extends TestCase
     {
         $this->gate->method('isOpen')->willReturn(true);
         $this->queue->method('firstStore')->willReturn(3);
-        $this->queue->method('next')->willReturn([3 => [10 => false]]);
+        $this->queue->method('next')->willReturn([3 => [10 => $this->mark('t')]]);
         $this->filter->method('filter')->willReturn([3 => ['changed' => [10], 'hashes' => [10 => 'x']]]);
         $this->notifier->expects($this->once())->method('notify')->willReturn(false);
         $this->gate->expects($this->once())->method('close');
@@ -104,15 +107,32 @@ class SendCheckedProductsTest extends TestCase
         $this->send(5);
     }
 
-    public function testABatchThatCannotBeComparedDoesNotBlockTheQueue(): void
+    public function testABatchThatCannotBeComparedStaysQueued(): void
     {
         $this->gate->method('isOpen')->willReturn(true);
-        $this->queue->method('firstStore')->willReturnOnConsecutiveCalls(3, null);
-        $this->queue->method('next')->willReturn([3 => [10 => false, 12 => false]]);
-        $this->filter->method('filter')->willThrowException(new \RuntimeException('broken row'));
-        $this->queue->expects($this->once())->method('remove')->with([3], [10, 12]);
+        $this->queue->method('firstStore')->willReturn(3);
+        $this->queue->method('next')->willReturn([3 => [10 => $this->mark('t')]]);
+        $this->filter->method('filter')->willThrowException(new \RuntimeException('deadlock'));
+        $this->notifier->expects($this->never())->method('notify');
+        $this->queue->expects($this->never())->method('remove');
 
         $this->send(5);
+    }
+
+    public function testOnlyOneRunSendsAtATime(): void
+    {
+        $this->locked = true;
+        $this->queue->expects($this->never())->method('firstStore');
+
+        $this->send(5);
+    }
+
+    /**
+     * @return array{forced: bool, token: string}
+     */
+    private function mark(string $token, bool $forced = false): array
+    {
+        return ['forced' => $forced, 'token' => $token];
     }
 
     private function send(int $runSeconds = 0): void
@@ -120,12 +140,16 @@ class SendCheckedProductsTest extends TestCase
         $stores = $this->createMock(CatalogCheckStores::class);
         $stores->method('inMode')->with('send')->willReturn([1, 2, 3]);
 
+        $lock = $this->createMock(LockManagerInterface::class);
+        $lock->method('lock')->willReturn(!$this->locked);
+
         (new SendCheckedProducts(
             $stores,
             $this->queue,
             $this->filter,
             $this->notifier,
             $this->gate,
+            $lock,
             new NullLogger(),
             $runSeconds
         ))->execute();

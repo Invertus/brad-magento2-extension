@@ -13,12 +13,13 @@
             <schedule>* * * * *</schedule>
         </job>
     </group>
-    <!-- A group of its own, so a long check never delays the every-minute sync -->
+    <!-- A group of its own, so a long check never delays the every-minute sync. After midnight: prices that
+         depend on the date have changed by then -->
     <group id="bradsearch_catalog_check">
         <job name="bradsearch_check_catalog"
              instance="BradSearch\SearchGraphQl\Cron\CheckCatalog"
              method="execute">
-            <schedule>0 1 * * *</schedule>
+            <schedule>30 1 * * *</schedule>
         </job>
         <job name="bradsearch_send_checked_products"
              instance="BradSearch\SearchGraphQl\Cron\SendCheckedProducts"

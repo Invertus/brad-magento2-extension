@@ -34,7 +34,7 @@ class CatalogCheckQueue
     /**
      * @param int $storeId
      * @param int[] $productIds
-     * @param bool $forced Send whatever the product's hash says: a store-wide setting changed
+     * @param bool $forced Send whatever the product's hash says: what changed is not in the hash
      * @return void
      */
     public function add(int $storeId, array $productIds, bool $forced = false): void
@@ -43,15 +43,17 @@ class CatalogCheckQueue
             return;
         }
 
+        // A new token at every mark, so a batch read before it does not remove it.
+        $token = bin2hex(random_bytes(16));
         $rows = [];
         foreach ($productIds as $productId) {
-            $rows[] = ['store_id' => $storeId, 'product_id' => $productId, 'forced' => (int)$forced];
+            $rows[] = ['store_id' => $storeId, 'product_id' => $productId, 'forced' => (int)$forced, 'token' => $token];
         }
         // A forced product stays forced when a later check finds it again.
         $this->resource->getConnection()->insertOnDuplicate(
             $this->table(),
             $rows,
-            $forced ? ['forced'] : ['product_id']
+            $forced ? ['forced', 'token'] : ['token']
         );
     }
 
@@ -83,7 +85,7 @@ class CatalogCheckQueue
      * @param int $storeId
      * @param int[] $storeIds Store views BradSearch reads together, $storeId among them
      * @param int $limit
-     * @return array<int, array<int, bool>> store id => product id => forced
+     * @return array<int, array<int, array{forced: bool, token: string}>> store id => product id => its mark
      */
     public function next(int $storeId, array $storeIds, int $limit): array
     {
@@ -102,11 +104,14 @@ class CatalogCheckQueue
         $next = [];
         foreach ($connection->fetchAll(
             $connection->select()
-                ->from($this->table(), ['store_id', 'product_id', 'forced'])
+                ->from($this->table(), ['store_id', 'product_id', 'forced', 'token'])
                 ->where('store_id IN (?)', $storeIds)
                 ->where('product_id IN (?)', $productIds)
         ) as $row) {
-            $next[(int)$row['store_id']][(int)$row['product_id']] = (bool)$row['forced'];
+            $next[(int)$row['store_id']][(int)$row['product_id']] = [
+                'forced' => (bool)$row['forced'],
+                'token' => (string)$row['token'],
+            ];
         }
 
         return $next;
@@ -115,13 +120,14 @@ class CatalogCheckQueue
     /**
      * @param int[] $storeIds
      * @param int[] $productIds
+     * @param string[] $tokens Of the marks that were read: a newer mark stays
      * @return void
      */
-    public function remove(array $storeIds, array $productIds): void
+    public function remove(array $storeIds, array $productIds, array $tokens): void
     {
         $this->resource->getConnection()->delete(
             $this->table(),
-            ['store_id IN (?)' => $storeIds, 'product_id IN (?)' => $productIds]
+            ['store_id IN (?)' => $storeIds, 'product_id IN (?)' => $productIds, 'token IN (?)' => $tokens]
         );
     }
 

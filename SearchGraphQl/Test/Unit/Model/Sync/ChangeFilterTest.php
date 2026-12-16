@@ -42,6 +42,9 @@ class ChangeFilterTest extends TestCase
     /** @var array<int, array<string, array<int, string|null>>> product id => from|to => store id => date */
     private array $specialDates = [];
 
+    /** @var array<int, array<int, array<string, string>>> product id => website id => date => rule price */
+    private array $rules = [];
+
     /** @var bool What Magento's own date check answers for a special price */
     private bool $specialPriceApplies = false;
 
@@ -69,6 +72,7 @@ class ChangeFilterTest extends TestCase
         $this->reader->method('read')->willReturnCallback(function (array $productIds): array {
             return [
                 'entity' => array_intersect_key($this->catalog, array_flip($productIds)),
+                'rules' => $this->rules,
                 'specialDates' => array_intersect_key($this->specialDates, array_flip($productIds)),
             ];
         });
@@ -112,6 +116,41 @@ class ChangeFilterTest extends TestCase
 
         $this->assertSame([10], $result[1]['changed']);
         $this->assertSame(['admin', '2026-11-12 00:00:00', null], $this->dateChecks[0]);
+    }
+
+    /**
+     * Two store views in different timezones, checked at the same moments around midnight.
+     */
+    public function testACatalogRulePriceOfTheStoreViewsNewDayIsAChangeWithNoOtherChange(): void
+    {
+        $this->catalog = [10 => ['sku' => 'a']];
+        $this->rules = [10 => [
+            1 => ['2026-11-11' => '9.00', '2026-11-12' => '8.00'],
+            5 => ['2026-11-11' => '9.00', '2026-11-12' => '8.00'],
+        ]];
+        $now = new \DateTimeImmutable('2026-11-11 21:30:00 UTC');
+        $this->timezone = $this->createMock(TimezoneInterface::class);
+        $this->timezone->method('scopeDate')->willReturnCallback(
+            static function (int $storeId) use (&$now): \DateTimeImmutable {
+                return $now->setTimezone(new \DateTimeZone($storeId === 1 ? 'Europe/Vilnius' : 'Europe/Stockholm'));
+            }
+        );
+        $filter = $this->filter();
+        $store = function () use ($filter): array {
+            $changed = [];
+            foreach ($filter->filter([1 => [10], 2 => [10]]) as $storeId => $result) {
+                $changed[$storeId] = $result['changed'];
+                $this->stored[$storeId] = $result['hashes'] + ($this->stored[$storeId] ?? []);
+            }
+            return $changed;
+        };
+        $store();
+
+        $this->assertSame([1 => [], 2 => []], $store());
+        $now = $now->modify('+1 hour');
+        $this->assertSame([1 => [10], 2 => []], $store(), 'Past midnight in Vilnius only');
+        $now = $now->modify('+1 hour');
+        $this->assertSame([1 => [], 2 => [10]], $store(), 'Past midnight in Stockholm too');
     }
 
     public function testTheStoreViewsOwnSpecialPriceDatesWinEvenWhenEmpty(): void

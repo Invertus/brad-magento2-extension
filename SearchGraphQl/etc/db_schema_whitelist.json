@@ -63,7 +63,19 @@
         "column": {
             "store_id": true,
             "product_id": true,
-            "forced": true
+            "forced": true,
+            "token": true
+        },
+        "constraint": {
+            "PRIMARY": true
+        }
+    },
+    "bradsearch_related_fingerprint": {
+        "column": {
+            "store_id": true,
+            "type": true,
+            "entity_id": true,
+            "hash": true
         },
         "constraint": {
             "PRIMARY": true
