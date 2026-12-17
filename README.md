@@ -41,17 +41,30 @@ Live sync reads Magento's changelogs, so it misses a direct database edit, a ren
 The nightly check compares the whole catalog with what BradSearch was sent. It is off by default and set per store
 view under **Real-time Sync Configuration → Nightly Catalog Check**:
 
-1. **Report only**: the products it finds are listed in `var/log/bradsearch_catalog_check.csv` (the list of the check
-   before is kept as `bradsearch_catalog_check.previous.csv`), the counts in `var/log/bradsearch.log`. Nothing is sent.
-2. Before **Send changed products**, run `bin/magento bradsearch:catalog-check:baseline` and then a full sync in BradSearch.
-   Until the baseline has finished nothing is sent, and an admin system message says so. The baseline records the
+1. Run `bin/magento bradsearch:catalog-check:baseline` and then a full sync in BradSearch. The baseline records the
    catalog as already sent, so changes made before it reach BradSearch only with that full sync. It also removes the
    products that were still waiting to be sent. Run both again when the admin message asks for it, as after adding or
    removing a price calculator module.
+2. Set **Report only**. The products each check finds are listed in `var/log/bradsearch_catalog_check.csv`, the counts
+   in `var/log/bradsearch.log`. Nothing is sent. Without the baseline the first reports list products BradSearch
+   already has.
+3. Once the reports look right, set **Send changed products**. Until the baseline has finished nothing is sent, and an
+   admin system message says so.
 
-The check sends 100 products at a time, waits until BradSearch has read them, and waits while a full sync runs. When
-very many products, categories or options are gone at once, it holds those deletions back and shows an admin message.
-If they really were deleted, run `bin/magento bradsearch:catalog-check:accept`.
+The check has its own cron group, `bradsearch_catalog_check`. Where cron runs named groups
+(`bin/magento cron:run --group=...`) instead of all of them, add that group, or the check never runs.
+
+The check sends 100 products at a time and waits until BradSearch has read them in every store view that sends, and it
+waits while a full sync runs. What BradSearch has not read after 30 minutes is sent again later, and the store view
+rests first: 10 minutes, then longer each time, up to 6 hours. `var/log/bradsearch.log` names the store view. When that
+repeats, check that your BradSearch application has this store view, or switch its check off.
+
+When very many products, categories or options are gone at once, the check holds those deletions back and shows an admin
+message. If they really were deleted, run `bin/magento bradsearch:catalog-check:accept`. It shows how many each store
+view holds and asks first; `--yes` or `--no-interaction` skips the question.
+
+A changed store-wide setting, such as a tax rate, sends the whole store view. With a daily currency rate import that is
+every night, for each store view whose default currency is not the base currency.
 [`SearchGraphQl/SYNC_COVERAGE.md`](SearchGraphQl/SYNC_COVERAGE.md) lists what the check does and does not see.
 
 ## Extending

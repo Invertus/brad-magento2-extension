@@ -11,8 +11,12 @@ Every field brad-app's products query returns, where it comes from, and what not
   Of the tax tables only the rates the store view calculates with count: for a guest at the default address and for
   the price's own tax at the shipping origin, per product tax class (`MagentoStoreSettings::taxRates`). Magento works
   them out, so every input of a rate counts: country, region, postcode, customer groups, rules, priorities. Of the
-  currency rates only the one from the base to the store view's default currency counts.
-- **parents** - a changed child also sends its bundle, grouped and configurable parents.
+  currency rates only the one from the base to the store view's default currency counts: where that is another
+  currency and the rates are imported daily, the whole store view is sent every night.
+- **parents** - a child also sends its bundle, grouped and configurable parents when something they use changed: its
+  price, special price and dates, tax class, catalog rule price, tier prices, bundle options, fixed product taxes,
+  status, website, stock, type, or an attribute a price calculator names. Its name, texts, images, categories and URL
+  do not reach a parent.
 - **NOTHING** - no check sees it. Only a full sync does.
 
 ## Fields
@@ -84,6 +88,11 @@ can need a second approval in BradSearch.
 
 A full sync covers these. Run one after a deployment.
 
-A change seen only by the nightly check reaches BradSearch up to a day late. A direct database edit that BradSearch
-reads and that is undone before the next check is seen: where the check sends, the products are hashed while they are
-read. Only one made and undone while a single page is being built is not.
+A change seen only by the nightly check reaches BradSearch up to a day late. One that BradSearch reads and that is
+undone before the next check is seen too: where the check sends, what a product shows (its hash, rows and names, and the
+settings) is compared before a page is built and again after it. Not seen is only what is made and undone while a single
+page is being built, and what is made and undone without BradSearch reading the product in between, which leaves
+BradSearch right. Where the check only reports, or is off, this comparison is not made.
+
+A real-time push is done once BradSearch has accepted it. Unlike the nightly check, real-time sync does not notice when
+BradSearch then fails to read the products. A BradSearch version that keeps accepted pushes does not lose them.

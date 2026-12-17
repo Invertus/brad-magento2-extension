@@ -93,8 +93,10 @@ class CatalogCheckAccept extends Command
                 $names['stores'][$storeId] ?? 0
             ));
         }
+        /** @psalm-suppress ReservedWord Symfony's own type */
+        $yes = (bool)$input->getOption('yes');
         $question = new ConfirmationQuestion('Were they really deleted, and may BradSearch remove them? [y/N] ', false);
-        if ($input->isInteractive() && !$input->getOption('yes')
+        if ($input->isInteractive() && !$yes
             && !(new QuestionHelper())->ask($input, $output, $question)
         ) {
             $output->writeln('Nothing was accepted.');
