@@ -10,6 +10,7 @@ use BradSearch\SearchGraphQl\Model\Sync\RelatedDataReader;
 use Magento\Catalog\Model\Indexer\Category\Product\TableMaintainer;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\DB\Adapter\AdapterInterface;
+use Magento\Framework\DB\Select;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -17,6 +18,9 @@ use PHPUnit\Framework\TestCase;
  */
 class RelatedDataReaderTest extends TestCase
 {
+    /** @var array<string, array<int, array<string, string>>> table => rows */
+    private array $tables = [];
+
     public function testAStoreViewWithoutACategoryIndexTableShowsNoCategories(): void
     {
         $connection = $this->createMock(AdapterInterface::class);
@@ -31,5 +35,49 @@ class RelatedDataReaderTest extends TestCase
             [],
             (new RelatedDataReader($resource, $tables))->productsUsing(RelatedDataReader::CATEGORY, [2], [10], 3)
         );
+    }
+
+    public function testAProductsParentsUseItsTierPricesAndNotItsUrls(): void
+    {
+        $this->tables = ['url_rewrite' => [['owner' => '10', 'request_path' => 'a']]];
+        $before = $this->rows();
+        $this->assertSame(32, strlen($before));
+        $this->assertFalse(RelatedDataReader::movedForParents($before, $this->rows()));
+
+        $this->tables['url_rewrite'] = [['owner' => '10', 'request_path' => 'b']];
+        $otherUrl = $this->rows();
+        $this->assertNotSame($before, $otherUrl);
+        $this->assertFalse(RelatedDataReader::movedForParents($before, $otherUrl));
+
+        $this->tables['catalog_product_entity_tier_price'] = [['owner' => '10', 'qty' => '5', 'value' => '9.00']];
+        $this->assertTrue(RelatedDataReader::movedForParents($otherUrl, $this->rows()));
+    }
+
+    private function rows(): string
+    {
+        $connection = $this->createMock(AdapterInterface::class);
+        $connection->method('isTableExists')->willReturn(true);
+        $connection->method('select')->willReturnCallback(function (): Select {
+            $table = '';
+            $select = $this->createMock(Select::class);
+            $select->method('from')->willReturnCallback(static function (string $name) use (&$table, $select): Select {
+                $table = $name;
+                return $select;
+            });
+            $select->method('where')->willReturnSelf();
+            $select->method('__toString')->willReturnCallback(static function () use (&$table): string {
+                return $table;
+            });
+            return $select;
+        });
+        $connection->method('fetchAll')->willReturnCallback(function (Select $select): array {
+            return $this->tables[(string)$select] ?? [];
+        });
+        $resource = $this->createMock(ResourceConnection::class);
+        $resource->method('getConnection')->willReturn($connection);
+        $resource->method('getTableName')->willReturnArgument(0);
+
+        return (new RelatedDataReader($resource, $this->createMock(TableMaintainer::class)))
+            ->productRows([10], [1])[1][10];
     }
 }

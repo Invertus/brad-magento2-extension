@@ -28,7 +28,15 @@ use Psr\Log\LoggerInterface;
  */
 class SyncChangedProducts
 {
-    private const NOTHING_CHANGED = ['changed' => [], 'moved' => [], 'hashes' => [], 'stored' => []];
+    private const NOTHING_CHANGED = [
+        'changed' => [], 'moved' => [], 'moved_for_parents' => [], 'hashes' => [], 'stored' => [],
+    ];
+
+    /**
+     * One price change can mark thousands of bundles. BradSearch reads up to this many products of a push with one
+     * request at a time and reads a bigger push with several side by side, so the rest waits for the next runs.
+     */
+    private const MAX_MARKED = 600;
 
     /**
      * @var ChangelogReader
@@ -285,7 +293,7 @@ class SyncChangedProducts
         $lastStockVersionId = $syncState->getLastStockVersionId();
 
         $held = $this->holding ? $this->heldProducts->forStore($storeId) : [];
-        $resend = $this->resending ? $this->resendProducts->forStore($storeId) : [];
+        $resend = $this->resending ? $this->resendProducts->forStore($storeId, self::MAX_MARKED) : [];
         $others = array_keys($held + array_fill_keys(array_keys($resend), false));
 
         $searchNew = $currentVersion > $lastVersionId;
@@ -341,7 +349,7 @@ class SyncChangedProducts
      *
      * @param array<int, int[]> $productIdsByStore
      * @param array<int, int[]> $forcedByStore Products to send whatever their hash
-     * @return array<int, array{changed: int[], moved: int[], hashes: array<int, string>, stored: array<int, string|null>}>|null Null sends everything
+     * @return array<int, array{changed: int[], moved: int[], moved_for_parents: int[], hashes: array<int, string>, stored: array<int, string|null>}>|null Null sends everything
      */
     private function filterChanges(array $productIdsByStore, array $forcedByStore): ?array
     {
@@ -709,7 +717,7 @@ class SyncChangedProducts
      * @param int $storeId
      * @param SyncState $syncState
      * @param array<string, mixed> $plan From plan()
-     * @param array{changed: int[], moved: int[], hashes: array<int, string>, stored: array<int, string|null>}|null $filtered Null sends every product to send
+     * @param array{changed: int[], moved: int[], moved_for_parents: int[], hashes: array<int, string>, stored: array<int, string|null>}|null $filtered Null sends every product to send
      * @param int $currentVersion
      * @return void
      */
@@ -729,7 +737,7 @@ class SyncChangedProducts
 
         $claim = '';
         if ($filtered !== null) {
-            $this->markParents($storeId, $productIds);
+            $this->markParents($storeId, $filtered['moved_for_parents'], $productIds);
             $claim = $this->changeFilter->claim($filtered['stored'], $filtered['hashes'], $storeId);
         }
 
@@ -763,21 +771,22 @@ class SyncChangedProducts
 
     /**
      * A bundle's, grouped or configurable product's price comes from its children, but its hash holds only
-     * their ids, so the filter drops it when a child's data changes. Marked, it is sent by the next run whatever
-     * its hash. Before the push: once the child's hash is stored nothing else tells its parent changed.
+     * their ids, so the filter drops it when a child's data changes. Marked, it is sent by one of the next runs
+     * whatever its hash. Before the push: once the child's hash is stored nothing else tells its parent changed.
      *
      * @param int $storeId
-     * @param int[] $productIds Changed products about to be sent
+     * @param int[] $moved Products where something moved that a parent uses
+     * @param int[] $productIds Every product about to be sent
      * @return void
      */
-    private function markParents(int $storeId, array $productIds): void
+    private function markParents(int $storeId, array $moved, array $productIds): void
     {
         if (!$this->resending) {
             return;
         }
 
         $parents = array_diff(
-            array_merge([], ...array_values($this->productRelations->parentsOf($productIds))),
+            array_merge([], ...array_values($this->productRelations->parentsOf($moved))),
             $productIds
         );
         if (!empty($parents)) {

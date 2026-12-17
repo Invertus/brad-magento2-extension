@@ -44,7 +44,7 @@ class SendCheckedProductsTest extends TestCase
     /** @var array<int, int[]> child id => parent ids */
     private array $parents = [];
 
-    /** @var array<int, int[]> store id => changed ids whose hash is the stored one all the same */
+    /** @var array<int, int[]> store id => changed ids where nothing moved that a parent uses */
     private array $unmoved = [];
 
     /** @var string[] Every step in order */
@@ -111,7 +111,7 @@ class SendCheckedProductsTest extends TestCase
         $this->assertSame([], $this->queued);
     }
 
-    public function testTheParentOfAProductWhoseHashMovedIsQueuedBeforeTheProductIsClaimed(): void
+    public function testTheParentOfAProductIsQueuedBeforeTheProductIsClaimedWhenItUsesWhatMoved(): void
     {
         $this->queued = [3 => [10 => $this->mark('t'), 11 => $this->mark('t'), 12 => $this->mark('t', true)]];
         $this->parents = [10 => [90, 11], 12 => [91]];
@@ -245,7 +245,9 @@ class SendCheckedProductsTest extends TestCase
             $result = [];
             foreach ($ids as $storeId => $productIds) {
                 $result[$storeId] = $this->changed($productIds);
-                $result[$storeId]['moved'] = array_values(array_diff($productIds, $this->unmoved[$storeId] ?? []));
+                $result[$storeId]['moved_for_parents'] = array_values(
+                    array_diff($productIds, $this->unmoved[$storeId] ?? [])
+                );
             }
             return $result;
         });
@@ -260,6 +262,7 @@ class SendCheckedProductsTest extends TestCase
         return [
             'changed' => $ids,
             'moved' => $ids,
+            'moved_for_parents' => $ids,
             'hashes' => array_fill_keys($ids, 'new'),
             'stored' => array_fill_keys($ids, 'old'),
         ];

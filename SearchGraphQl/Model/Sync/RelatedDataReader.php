@@ -45,6 +45,11 @@ class RelatedDataReader
     ];
 
     /**
+     * A product's fingerprint is one part for its URLs and one for the rows a price is made of, equally long
+     */
+    private const URLS_LENGTH = 16;
+
+    /**
      * @var ResourceConnection
      */
     private ResourceConnection $resource;
@@ -144,14 +149,22 @@ class RelatedDataReader
                 'redirect_type = ?' => 0,
             ]);
             foreach ($productIds as $productId) {
-                $hashes[$storeId][$productId] = (string)hash(
-                    'md5',
-                    json_encode([$urls[$productId] ?? [], $shared[$productId] ?? []], JSON_THROW_ON_ERROR)
-                );
+                $hashes[$storeId][$productId] = substr($this->rowsHash($urls[$productId] ?? []), 0, self::URLS_LENGTH)
+                    . substr($this->rowsHash($shared[$productId] ?? []), 0, self::URLS_LENGTH);
             }
         }
 
         return $hashes;
+    }
+
+    /**
+     * @param string $stored From productRows() at an earlier time
+     * @param string $now From productRows()
+     * @return bool Whether something moved that a parent's price comes from; its children's URLs do not reach it
+     */
+    public static function movedForParents(string $stored, string $now): bool
+    {
+        return (string)substr($stored, self::URLS_LENGTH) !== (string)substr($now, self::URLS_LENGTH);
     }
 
     /**
@@ -187,6 +200,16 @@ class RelatedDataReader
             sort($lines, SORT_STRING);
             return $lines;
         }, $rows);
+    }
+
+    /**
+     * @param array<int|string, mixed> $rows
+     * @return string
+     * @throws \JsonException
+     */
+    private function rowsHash(array $rows): string
+    {
+        return (string)hash('md5', json_encode($rows, JSON_THROW_ON_ERROR));
     }
 
     /**

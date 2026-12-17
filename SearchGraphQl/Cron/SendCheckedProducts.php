@@ -220,7 +220,7 @@ class SendCheckedProducts
             $claims = [];
             foreach ($filtered as $id => $result) {
                 // Before the claim: once a child's new hash can be stored nothing else tells its parent changed.
-                $this->queueParents($id, $result['moved'], $productIds);
+                $this->queueParents($id, $result['moved_for_parents'], $productIds);
                 $claims[$id] = $this->changeFilter->claim($result['stored'], $result['hashes'], $id);
             }
             $this->gate->close($productIds, time());
@@ -253,7 +253,7 @@ class SendCheckedProducts
      * here they wait their turn.
      *
      * @param int $storeId
-     * @param int[] $moved Products whose hash moved
+     * @param int[] $moved Products where something moved that a parent uses
      * @param int[] $productIds The whole batch
      * @return void
      */

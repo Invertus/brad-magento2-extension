@@ -177,9 +177,10 @@ class CatalogCheck
             $changed = array_values(array_intersect($result['changed'], $inCatalog));
             $gone = array_values(array_diff($result['changed'], $inCatalog));
             $deleted[$storeId] = array_merge($deleted[$storeId], $gone);
-            [$changedRows, $unseenRows] = $this->changedRows($storeId, $rows);
+            [$changedRows, $unseenRows, $movedForParents] = $this->changedRows($storeId, $rows);
             if ($seen[$storeId]) {
                 $changedRows += $unseenRows;
+                $movedForParents = array_merge($movedForParents, array_keys($unseenRows));
                 $unseenRows = [];
             }
             $related = [array_keys($changedRows), $this->using($names[$storeId], $inCatalog, $storeId)];
@@ -191,7 +192,11 @@ class CatalogCheck
                 $related[] = $this->using(array_map('array_flip', $range['names']), $ids, $storeId);
                 $whole = $range['forced'] ? array_merge($whole, $ids) : $whole;
             }
-            $related = $this->withParents($changed, array_values(array_unique(array_merge(...$related))));
+            $related[] = $this->parentsOf(array_merge(
+                array_intersect($result['moved_for_parents'], $inCatalog),
+                $movedForParents
+            ));
+            $related = array_values(array_unique(array_merge(...$related)));
             $onlyRelated = array_values(array_diff($related, $changed));
             $this->report->add($storeId, 'different', $changed);
             $this->report->add($storeId, 'related', $onlyRelated);
@@ -380,17 +385,25 @@ class CatalogCheck
     /**
      * @param int $storeId
      * @param array<int, string> $rows product id => hash now
-     * @return array{0: array<int, string>, 1: array<int, string>} The ones that are not what was last handled, and
-     *         the ones never seen
+     * @return array{0: array<int, string>, 1: array<int, string>, 2: int[]} The ones that are not what was last
+     *         handled, the ones never seen, and the ids of the first where something moved that a parent uses
      */
     private function changedRows(int $storeId, array $rows): array
     {
         if (empty($rows)) {
-            return [[], []];
+            return [[], [], []];
         }
         $stored = $this->fingerprints->stored($storeId, RelatedFingerprints::PRODUCT, array_keys($rows));
 
-        return [array_diff_assoc(array_intersect_key($rows, $stored), $stored), array_diff_key($rows, $stored)];
+        $changed = array_diff_assoc(array_intersect_key($rows, $stored), $stored);
+
+        return [
+            $changed,
+            array_diff_key($rows, $stored),
+            array_values(array_filter(array_keys($changed), static function (int $id) use ($rows, $stored): bool {
+                return RelatedDataReader::movedForParents($stored[$id], $rows[$id]);
+            })),
+        ];
     }
 
     /**
@@ -413,15 +426,14 @@ class CatalogCheck
      * A bundle, grouped or configurable product's price comes from its children, and its hash holds only their
      * ids.
      *
-     * @param int[] $changed
-     * @param int[] $related Products to send although their own hash may be the same
-     * @return int[] $related and the parents of both
+     * @param int[] $moved Products where something moved that a parent uses
+     * @return int[]
      */
-    private function withParents(array $changed, array $related): array
+    private function parentsOf(array $moved): array
     {
-        $parents = $this->productRelations->parentsOf(array_values(array_unique(array_merge($changed, $related))));
-
-        return array_values(array_unique(array_merge($related, ...array_values($parents))));
+        return array_merge([], ...array_values(
+            $this->productRelations->parentsOf(array_values(array_unique($moved)))
+        ));
     }
 
     /**

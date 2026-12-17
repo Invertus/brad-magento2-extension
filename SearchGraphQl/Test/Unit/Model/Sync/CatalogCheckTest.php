@@ -45,6 +45,9 @@ class CatalogCheckTest extends TestCase
     /** @var array<int, int[]> child id => parent ids */
     private array $parents = [];
 
+    /** @var int[] Changed products where nothing moved that a parent uses */
+    private array $unusedByParents = [];
+
     /** @var array<string, array<int, string>> type => id => hash now */
     private array $names = ['category' => [], 'option' => [], 'attribute' => []];
 
@@ -144,6 +147,26 @@ class CatalogCheckTest extends TestCase
 
         $this->assertSame(['queue 1 10 forced', 'queue 1 20'], $this->writes);
         $this->assertSame(1, $counts[1]['related']);
+    }
+
+    public function testOnlyWhatAParentUsesQueuesIt(): void
+    {
+        $this->parents = [20 => [10], 30 => [11], 40 => [12], 50 => [13], 60 => [14]];
+        $this->unusedByParents = [20];
+        $url = str_repeat('a', 16);
+        $price = str_repeat('b', 16);
+        $this->rows = [40 => 'a new URL is16ch' . $price, 50 => $url . 'a new tier price', 60 => $url . $price];
+        $this->storedNames['product'] = [40 => $url . $price, 50 => $url . $price];
+        $this->names['category'] = [3 => 'new name'];
+        $this->storedNames['category'] = [3 => 'old name'];
+        $this->uses(['category' => [30]]);
+        $check = $this->check([10, 11, 12, 13, 14, 20, 30, 40, 50, 60], [1 => [10, 11, 12, 13, 14, 20, 30, 40, 50, 60]]);
+        $this->changed([20]);
+
+        $check->check([1], [1], []);
+
+        $this->assertSame('queue 1 40,50,60,30,13,14 forced', $this->writes[0]);
+        $this->assertSame('queue 1 20', $this->writes[1]);
     }
 
     public function testARenameQueuesTheProductsThatUseItBeforeItCountsAsHandled(): void
@@ -466,6 +489,7 @@ class CatalogCheckTest extends TestCase
         return [
             'changed' => $productIds,
             'moved' => $productIds,
+            'moved_for_parents' => array_values(array_diff($productIds, $this->unusedByParents)),
             'hashes' => array_fill_keys($productIds, 'h'),
             'stored' => array_fill_keys($productIds, 'old'),
         ];
