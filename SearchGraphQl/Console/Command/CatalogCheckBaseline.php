@@ -101,26 +101,34 @@ class CatalogCheckBaseline extends Command
      */
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
+        $storeIds = $this->stores->syncEnabled();
+        if (empty($storeIds)) {
+            $output->writeln('<error>No store view has real-time sync on, so nothing was recorded.</error>');
+            return 1;
+        }
         if (!$this->lockManager->lock(CheckCatalog::LOCK, 0)) {
             $output->writeln('<error>The catalog check is running, try again later.</error>');
             return 1;
         }
 
         try {
-            $failed = 0;
-            $storeIds = $this->stores->syncEnabled();
+            $complete = true;
             array_map([$this->baselines, 'started'], $storeIds);
             $settings = array_map([$this->settings, 'current'], array_combine($storeIds, $storeIds));
             foreach ($this->check->baseline($storeIds) as $storeId => $count) {
                 $this->settings->remember($storeId, $settings[$storeId]);
-                $failed += $count['failed'];
                 $output->writeln(sprintf(
                     'Store view %d: %d products recorded, %d could not be read',
                     $storeId,
                     $count['checked'],
                     $count['failed']
                 ));
-                if ($count['failed'] === 0) {
+                if (in_array(null, $settings[$storeId], true)) {
+                    $output->writeln(sprintf('Store view %d: its store-wide settings could not be read', $storeId));
+                    $complete = false;
+                } elseif ($count['failed'] > 0) {
+                    $complete = false;
+                } else {
                     // The full sync brings what was still waiting to be sent.
                     $output->writeln(sprintf(
                         'Store view %d: %d waiting products removed, the full sync covers them',
@@ -135,7 +143,7 @@ class CatalogCheckBaseline extends Command
         } finally {
             $this->lockManager->unlock(CheckCatalog::LOCK);
         }
-        if ($failed > 0) {
+        if (!$complete) {
             $output->writeln('<error>Not complete, see var/log/bradsearch.log. Run it again.</error>');
             return 1;
         }

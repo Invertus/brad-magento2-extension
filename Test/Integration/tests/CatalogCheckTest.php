@@ -682,7 +682,7 @@ class CatalogCheckTest extends IntegrationTestCase
         $this->checkAndSend();
         $this->assertSame([[$this->productId('BRAD-IT-BETA'), $last]], $this->pushedIds());
 
-        $this->runCli('bradsearch:catalog-check:accept');
+        $this->runCli('bradsearch:catalog-check:accept --no-interaction');
         $this->openGate();
         $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
         $this->openGate();
@@ -710,7 +710,7 @@ class CatalogCheckTest extends IntegrationTestCase
         $held = "SELECT COUNT(*) FROM bradsearch_related_fingerprint WHERE hash = 'held'";
         $this->assertSame('110', (string)$this->db()->query($held)->fetchColumn());
 
-        $this->runCli('bradsearch:catalog-check:accept');
+        $this->runCli('bradsearch:catalog-check:accept --no-interaction');
         $this->checkAndSend();
         $gone = "SELECT COUNT(*) FROM bradsearch_related_fingerprint WHERE hash IN ('held', 'accepted')";
         $this->assertSame('0', (string)$this->db()->query($gone)->fetchColumn());

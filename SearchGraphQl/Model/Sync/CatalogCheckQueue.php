@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace BradSearch\SearchGraphQl\Model\Sync;
 
 use Magento\Framework\App\ResourceConnection;
+use Magento\Framework\DB\Sql\Expression;
 
 /**
  * Products the catalog check found different and has not sent yet.
@@ -105,13 +106,32 @@ class CatalogCheckQueue
     }
 
     /**
+     * @return array{count: int, stores: array<int, int>} How many deletions are held, each counted once though several store
+     *         views hold it, and store id => how many it holds
+     */
+    public function held(): array
+    {
+        $connection = $this->resource->getConnection();
+        $select = $connection->select()->from($this->table(), [])->where('deletion = ?', self::HELD);
+
+        return [
+            'count' => (int)$connection->fetchOne(
+                (clone $select)->columns(['count' => new Expression('COUNT(DISTINCT product_id)')])
+            ),
+            'stores' => array_map('intval', $connection->fetchPairs(
+                $select->columns(['store_id', 'count' => new Expression('COUNT(*)')])->group('store_id')
+            )),
+        ];
+    }
+
+    /**
      * Send the held deletions
      *
-     * @return int How many there were
+     * @return void
      */
-    public function acceptDeletions(): int
+    public function acceptDeletions(): void
     {
-        return $this->resource->getConnection()->update(
+        $this->resource->getConnection()->update(
             $this->table(),
             ['deletion' => self::ALLOWED],
             ['deletion = ?' => self::HELD]

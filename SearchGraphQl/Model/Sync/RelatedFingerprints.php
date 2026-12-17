@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace BradSearch\SearchGraphQl\Model\Sync;
 
 use Magento\Framework\App\ResourceConnection;
+use Magento\Framework\DB\Sql\Expression;
 use Magento\Framework\FlagManager;
 
 /**
@@ -150,13 +151,32 @@ class RelatedFingerprints
     }
 
     /**
+     * @return array{count: int, stores: array<int, int>} How many entries are held, each counted once though several store
+     *         views hold it, and store id => how many it holds
+     */
+    public function held(): array
+    {
+        $connection = $this->resource->getConnection();
+        $select = $connection->select()->from($this->table(), [])->where('hash = ?', self::HELD);
+
+        return [
+            'count' => (int)$connection->fetchOne(
+                (clone $select)->columns(['count' => new Expression('COUNT(DISTINCT type, entity_id)')])
+            ),
+            'stores' => array_map('intval', $connection->fetchPairs(
+                $select->columns(['store_id', 'count' => new Expression('COUNT(*)')])->group('store_id')
+            )),
+        ];
+    }
+
+    /**
      * Let the next check treat the held entries as deleted
      *
-     * @return int How many there were
+     * @return void
      */
-    public function accept(): int
+    public function accept(): void
     {
-        return $this->resource->getConnection()->update(
+        $this->resource->getConnection()->update(
             $this->table(),
             ['hash' => self::ACCEPTED],
             ['hash = ?' => self::HELD]

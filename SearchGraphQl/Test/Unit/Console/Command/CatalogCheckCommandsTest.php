@@ -36,6 +36,15 @@ class CatalogCheckCommandsTest extends TestCase
 
     private bool $locked = true;
 
+    /** @var array<string, string|null> */
+    private array $settings = ['tax' => 'x'];
+
+    /** @var array{count: int, stores: array<int, int>} */
+    private array $held = ['count' => 120, 'stores' => [1 => 120, 2 => 110]];
+
+    /** @var array{count: int, stores: array<int, int>} */
+    private array $heldNames = ['count' => 5, 'stores' => [2 => 5]];
+
     protected function setUp(): void
     {
         $this->queue = $this->createMock(CatalogCheckQueue::class);
@@ -80,9 +89,60 @@ class CatalogCheckCommandsTest extends TestCase
         $this->assertSame([], $this->steps);
     }
 
+    public function testABaselineWithNoStoreViewToSyncSaysSoAndFails(): void
+    {
+        $output = $this->baseline([], 1);
+
+        $this->assertStringContainsString('No store view has real-time sync on', $output);
+        $this->assertStringNotContainsString('Now run a full sync', $output);
+        $this->assertSame([], $this->steps);
+    }
+
+    public function testABaselineIsNotDoneWhereTheSettingsCouldNotBeRead(): void
+    {
+        $this->settings = ['tax' => 'x', 'prices' => null];
+
+        $output = $this->baseline([1 => 0], 1);
+
+        $this->assertStringContainsString('Store view 1: its store-wide settings could not be read', $output);
+        $this->assertNotContains('done 1', $this->steps);
+        $this->assertNotContains('clear 1', $this->steps);
+    }
+
+    public function testAcceptAsksFirstAndSaysWhatForWhichStoreView(): void
+    {
+        $this->queue->expects($this->never())->method('acceptDeletions');
+
+        $output = $this->accept(1, [], ['no']);
+
+        $this->assertStringContainsString('Store view 1: 120 deleted products, 0 deleted categories', $output);
+        $this->assertStringContainsString('Store view 2: 110 deleted products, 5 deleted categories', $output);
+        $this->assertStringContainsString('Nothing was accepted', $output);
+        $this->assertSame([], $this->steps);
+        $this->assertSame(['baseline' => [1, 2], 'held' => [1]], $this->notices->all());
+    }
+
+    public function testAcceptDoesNotAskWithYesOrWithoutAPersonAndGoesOnAfterAYes(): void
+    {
+        $this->queue->expects($this->exactly(3))->method('acceptDeletions');
+
+        $this->accept(0, ['--yes' => true], []);
+        $this->accept(0, [], ['yes']);
+        $this->accept(0);
+    }
+
+    public function testAcceptWithNothingHeldSaysSo(): void
+    {
+        $this->held = ['count' => 0, 'stores' => []];
+        $this->heldNames = ['count' => 0, 'stores' => []];
+        $this->queue->expects($this->never())->method('acceptDeletions');
+
+        $this->assertStringContainsString('Nothing is held back', $this->accept(0));
+    }
+
     public function testAcceptReleasesDeletionsAndNames(): void
     {
-        $this->queue->method('acceptDeletions')->willReturn(120);
+        $this->queue->expects($this->once())->method('acceptDeletions');
 
         $output = $this->accept(0);
 
@@ -108,7 +168,7 @@ class CatalogCheckCommandsTest extends TestCase
             }, $failed);
         });
         $settings = $this->createMock(StoreWideSettings::class);
-        $settings->method('current')->willReturn(['tax' => 'x']);
+        $settings->method('current')->willReturn($this->settings);
         $settings->method('remember')->willReturnCallback(function (int $storeId): void {
             $this->steps[] = "remember $storeId";
         });
@@ -130,14 +190,21 @@ class CatalogCheckCommandsTest extends TestCase
         ), $exitCode);
     }
 
-    private function accept(int $exitCode): string
+    /**
+     * @param array<string, mixed> $input
+     * @param string[]|null $answers Null when nobody is there to answer
+     */
+    private function accept(int $exitCode, array $input = [], ?array $answers = null): string
     {
+        $this->queue->method('held')->willReturn($this->held);
         $fingerprints = $this->createMock(RelatedFingerprints::class);
-        $fingerprints->method('accept')->willReturn(5);
+        $fingerprints->method('held')->willReturn($this->heldNames);
 
         return $this->execute(
             new CatalogCheckAccept($this->queue, $fingerprints, $this->notices, $this->lock()),
-            $exitCode
+            $exitCode,
+            $input,
+            $answers
         );
     }
 
@@ -153,10 +220,15 @@ class CatalogCheckCommandsTest extends TestCase
         return $lock;
     }
 
-    private function execute(Command $command, int $exitCode): string
+    /**
+     * @param array<string, mixed> $input
+     * @param string[]|null $answers
+     */
+    private function execute(Command $command, int $exitCode, array $input = [], ?array $answers = null): string
     {
         $tester = new CommandTester($command);
-        $this->assertSame($exitCode, $tester->execute([]));
+        $tester->setInputs($answers ?? []);
+        $this->assertSame($exitCode, $tester->execute($input, ['interactive' => $answers !== null]));
 
         return $tester->getDisplay();
     }
