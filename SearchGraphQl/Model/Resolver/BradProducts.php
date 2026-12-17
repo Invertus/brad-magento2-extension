@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace BradSearch\SearchGraphQl\Model\Resolver;
 
 use BradSearch\SearchGraphQl\Api\PriceCalculatorInterface;
+use BradSearch\SearchGraphQl\Api\PricePreloaderInterface;
 use BradSearch\SearchGraphQl\Model\Api\Auth\ApiKeyValidator;
 use BradSearch\SearchGraphQl\Model\Price\CalculatedPriceMapper;
 use BradSearch\SearchGraphQl\Model\Sync\FetchRecorder;
@@ -215,6 +216,8 @@ class BradProducts implements ResolverInterface
             }
         }
 
+        $this->preloadPrices($products, $storeId);
+
         foreach ($products as $product) {
             $entityId = $product->getId();
             $fetchedIds[] = (int)$entityId;
@@ -328,6 +331,30 @@ class BradProducts implements ResolverInterface
             ->reset(Select::LIMIT_COUNT)
             ->reset(Select::LIMIT_OFFSET)
             ->columns('e.entity_id');
+    }
+
+    /**
+     * Preloading only saves queries, so a failure is logged and the products are priced without it.
+     *
+     * @param Product[] $products
+     * @param int $storeId
+     * @return void
+     */
+    private function preloadPrices(array $products, int $storeId): void
+    {
+        if ($products === [] || !$this->priceCalculator instanceof PricePreloaderInterface) {
+            return;
+        }
+
+        try {
+            $this->priceCalculator->preload($products, $storeId);
+        } catch (Throwable $e) {
+            $this->logger->warning('bradProducts: prices could not be preloaded for the page', [
+                'store_id' => $storeId,
+                'error' => $e->getMessage(),
+                'exception' => get_class($e),
+            ]);
+        }
     }
 
     private function buildItem(Product $product, int $storeId): array
