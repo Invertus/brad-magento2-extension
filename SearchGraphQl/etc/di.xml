@@ -94,9 +94,29 @@
     <type name="Magento\Framework\Console\CommandListInterface">
         <arguments>
             <argument name="commands" xsi:type="array">
-                <item name="bradsearch_catalog_check_baseline" xsi:type="object">BradSearch\SearchGraphQl\Console\Command\CatalogCheckBaseline\Proxy</item>
-                <item name="bradsearch_catalog_check_accept" xsi:type="object">BradSearch\SearchGraphQl\Console\Command\CatalogCheckAccept\Proxy</item>
+                <item name="bradsearch_catalog_check_baseline" xsi:type="object">BradSearch\SearchGraphQl\Console\Command\CatalogCheckBaseline</item>
+                <item name="bradsearch_catalog_check_accept" xsi:type="object">BradSearch\SearchGraphQl\Console\Command\CatalogCheckAccept</item>
             </argument>
+        </arguments>
+    </type>
+
+    <!-- Every bin/magento call builds every command: with proxies that needs no database. -->
+    <type name="BradSearch\SearchGraphQl\Console\Command\CatalogCheckBaseline">
+        <arguments>
+            <argument name="stores" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\CatalogCheckStores\Proxy</argument>
+            <argument name="check" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\CatalogCheck\Proxy</argument>
+            <argument name="settings" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\StoreWideSettings\Proxy</argument>
+            <argument name="baselines" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\CatalogCheckBaselines\Proxy</argument>
+            <argument name="queue" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\CatalogCheckQueue\Proxy</argument>
+            <argument name="notices" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\CatalogCheckNotices\Proxy</argument>
+        </arguments>
+    </type>
+
+    <type name="BradSearch\SearchGraphQl\Console\Command\CatalogCheckAccept">
+        <arguments>
+            <argument name="queue" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\CatalogCheckQueue\Proxy</argument>
+            <argument name="fingerprints" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\RelatedFingerprints\Proxy</argument>
+            <argument name="notices" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\CatalogCheckNotices\Proxy</argument>
         </arguments>
     </type>
 
