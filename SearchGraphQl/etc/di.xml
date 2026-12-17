@@ -85,6 +85,7 @@
     <!-- A price calculator that reads other store-wide settings adds a providers item. -->
     <type name="BradSearch\SearchGraphQl\Model\Sync\StoreWideSettings">
         <arguments>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\VirtualLogger</argument>
             <argument name="providers" xsi:type="array">
                 <item name="magento" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\MagentoStoreSettings</item>
             </argument>

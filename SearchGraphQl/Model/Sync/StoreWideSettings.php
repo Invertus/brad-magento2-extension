@@ -8,6 +8,7 @@ namespace BradSearch\SearchGraphQl\Model\Sync;
 
 use BradSearch\SearchGraphQl\Api\StoreWideSettingsProviderInterface;
 use Magento\Framework\FlagManager;
+use Psr\Log\LoggerInterface;
 
 /**
  * Notices when a setting that affects every product of a store view has changed since the catalog check
@@ -28,11 +29,17 @@ class StoreWideSettings
     private array $providers;
 
     /**
+     * @var LoggerInterface
+     */
+    private LoggerInterface $logger;
+
+    /**
      * @param FlagManager $flagManager
+     * @param LoggerInterface $logger
      * @param StoreWideSettingsProviderInterface[] $providers
      * @throws \InvalidArgumentException
      */
-    public function __construct(FlagManager $flagManager, array $providers = [])
+    public function __construct(FlagManager $flagManager, LoggerInterface $logger, array $providers = [])
     {
         foreach ($providers as $name => $provider) {
             if (!$provider instanceof StoreWideSettingsProviderInterface) {
@@ -45,22 +52,31 @@ class StoreWideSettings
         }
 
         $this->flagManager = $flagManager;
+        $this->logger = $logger;
         $this->providers = $providers;
     }
 
     /**
      * @param int $storeId
-     * @return array<string, string> provider name => hash of its settings now
-     * @throws \JsonException
+     * @return array<string, string|null> provider name => hash of its settings now, null when it failed
      */
     public function current(int $storeId): array
     {
         $current = [];
         foreach ($this->providers as $name => $provider) {
-            $current[(string)$name] = (string)hash(
-                'sha256',
-                json_encode($provider->getSettings($storeId), JSON_THROW_ON_ERROR)
-            );
+            try {
+                $current[(string)$name] = (string)hash(
+                    'sha256',
+                    json_encode($provider->getSettings($storeId), JSON_THROW_ON_ERROR)
+                );
+            } catch (\Throwable $e) {
+                $current[(string)$name] = null;
+                $this->logger->error('BradSearch Catalog check: Store-wide settings could not be read', [
+                    'store_id' => $storeId,
+                    'provider' => $name,
+                    'error' => $e->getMessage()
+                ]);
+            }
         }
 
         return $current;
@@ -68,7 +84,7 @@ class StoreWideSettings
 
     /**
      * @param int $storeId
-     * @param array<string, string> $current From current()
+     * @param array<string, string|null> $current From current()
      * @return string[] Names of the providers whose settings changed
      */
     public function changed(int $storeId, array $current): array
@@ -76,7 +92,7 @@ class StoreWideSettings
         $known = $this->known($storeId);
         $changed = [];
         foreach ($current as $name => $hash) {
-            if (isset($known[$name]) && $known[$name] !== $hash) {
+            if ($hash !== null && isset($known[$name]) && $known[$name] !== $hash) {
                 $changed[] = $name;
             }
         }
@@ -88,25 +104,28 @@ class StoreWideSettings
      * Remember providers not seen before, leave the changed ones for a check that sends them
      *
      * @param int $storeId
-     * @param array<string, string> $current From current()
+     * @param array<string, string|null> $current From current()
      * @return void
      */
     public function rememberNew(int $storeId, array $current): void
     {
-        $known = $this->known($storeId);
-        if (array_diff_key($current, $known) !== []) {
-            $this->remember($storeId, $known + $current);
-        }
+        $this->remember($storeId, array_diff_key($current, $this->known($storeId)));
     }
 
     /**
+     * A provider that failed keeps what it last answered
+     *
      * @param int $storeId
-     * @param array<string, string> $current From current()
+     * @param array<string, string|null> $current From current()
      * @return void
      */
     public function remember(int $storeId, array $current): void
     {
-        $this->flagManager->saveFlag(self::FLAG_PREFIX . $storeId, $current);
+        $known = $this->known($storeId);
+        $now = array_filter($current) + $known;
+        if ($now !== $known) {
+            $this->flagManager->saveFlag(self::FLAG_PREFIX . $storeId, $now);
+        }
     }
 
     /**

@@ -144,7 +144,7 @@ class CheckCatalog
             if ($count['deletions_held'] + $count['names_held'] > 0) {
                 $held[] = $storeId;
             }
-            if ($count['failed'] > 0) {
+            if ($count['failed'] > 0 || in_array(null, $current[$storeId], true)) {
                 $failed[] = $storeId;
             }
             $this->logger->info('BradSearch Catalog check: Finished', [

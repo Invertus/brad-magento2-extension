@@ -10,6 +10,7 @@ use BradSearch\SearchGraphQl\Api\StoreWideSettingsProviderInterface;
 use BradSearch\SearchGraphQl\Model\Sync\StoreWideSettings;
 use Magento\Framework\FlagManager;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\NullLogger;
 
 class StoreWideSettingsTest extends TestCase
 {
@@ -41,14 +42,33 @@ class StoreWideSettingsTest extends TestCase
         $this->assertSame([], $after->changed(1, $after->current(1)));
     }
 
+    /**
+     * What it last answered is kept, so a change made while it failed is still found afterwards.
+     */
+    public function testAProviderThatFailsIsNoChangeAndLosesNone(): void
+    {
+        $before = $this->settings(['tax' => ['rate' => 21], 'prices' => ['x' => 1]]);
+        $before->remember(1, $before->current(1));
+
+        $failing = $this->settings(['tax' => ['rate' => 22], 'prices' => new \RuntimeException('no table')]);
+        $current = $failing->current(1);
+        $this->assertNull($current['prices']);
+        $this->assertSame(['tax'], $failing->changed(1, $current));
+        $failing->rememberNew(1, $current);
+        $failing->remember(1, $current);
+
+        $after = $this->settings(['tax' => ['rate' => 22], 'prices' => ['x' => 2]]);
+        $this->assertSame(['prices'], $after->changed(1, $after->current(1)));
+    }
+
     public function testRefusesAProviderOfAnotherType(): void
     {
         $this->expectException(\InvalidArgumentException::class);
-        new StoreWideSettings($this->createMock(FlagManager::class), ['bad' => new \stdClass()]);
+        new StoreWideSettings($this->createMock(FlagManager::class), new NullLogger(), ['bad' => new \stdClass()]);
     }
 
     /**
-     * @param array<string, array<string, mixed>> $values provider name => its settings
+     * @param array<string, array<string, mixed>|\Throwable> $values provider name => its settings
      */
     private function settings(array $values): StoreWideSettings
     {
@@ -61,9 +81,13 @@ class StoreWideSettingsTest extends TestCase
             return true;
         });
 
-        return new StoreWideSettings($manager, array_map(function (array $settings) {
+        return new StoreWideSettings($manager, new NullLogger(), array_map(function ($settings) {
             $provider = $this->createMock(StoreWideSettingsProviderInterface::class);
-            $provider->method('getSettings')->willReturn($settings);
+            if ($settings instanceof \Throwable) {
+                $provider->method('getSettings')->willThrowException($settings);
+            } else {
+                $provider->method('getSettings')->willReturn($settings);
+            }
             return $provider;
         }, $values));
     }

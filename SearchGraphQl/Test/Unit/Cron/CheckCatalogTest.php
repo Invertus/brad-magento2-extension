@@ -37,11 +37,16 @@ class CheckCatalogTest extends TestCase
 
     private CatalogCheckNotices $notices;
 
+    /** @var int|null Store view one of whose settings providers fails */
+    private ?int $settingsFail = null;
+
     protected function setUp(): void
     {
         $this->check = $this->createMock(CatalogCheck::class);
         $this->settings = $this->createMock(StoreWideSettings::class);
-        $this->settings->method('current')->willReturn(['tax' => 'new']);
+        $this->settings->method('current')->willReturnCallback(function (int $storeId): array {
+            return ['tax' => 'new'] + ($storeId === $this->settingsFail ? ['prices' => null] : []);
+        });
         $this->lock = $this->createMock(LockManagerInterface::class);
         $this->notices = new CatalogCheckNotices($this->flagManager());
     }
@@ -73,6 +78,27 @@ class CheckCatalogTest extends TestCase
         $this->lock->expects($this->once())->method('unlock');
 
         $this->cron([1], [2]);
+    }
+
+    public function testAStoreViewWhoseSettingsCannotBeReadIsStillCheckedAndSaysSo(): void
+    {
+        $this->lock->method('lock')->willReturn(true);
+        $this->settingsFail = 1;
+        $this->check->expects($this->once())->method('check')->with([1, 2], [1, 2], [])
+            ->willReturn([1 => self::COUNT, 2 => self::COUNT]);
+
+        $this->cron([1, 2], []);
+
+        $this->assertSame(['failed' => [1]], $this->notices->all());
+    }
+
+    public function testTheMessageGoesAwayWhenTheCheckIsSwitchedOff(): void
+    {
+        $this->notices->replace(['held' => [1], 'baseline' => [2]]);
+
+        $this->cron([], []);
+
+        $this->assertSame([], $this->notices->all());
     }
 
     public function testAChangedSettingIsRememberedThoughAGroupFailedBecauseItsRangeIsKept(): void
