@@ -53,11 +53,22 @@ class FetchGateTest extends TestCase
         // One BradSearch was not expected to read for does not count.
         $this->gate->noteRead(9, [1, 2], 1500);
         $this->assertFalse($this->gate->isOpen(1700));
+        $this->assertArrayNotHasKey('bradsearch_catalog_check_read_9', $this->flags);
 
         $this->gate->noteRead(3, [1, 2], 1600);
         $this->assertFalse($this->gate->isOpen(2199));
         $this->assertTrue($this->gate->isOpen(2200));
         $this->assertSame([1 => [], 2 => [], 3 => []], $this->gate->unread());
+    }
+
+    public function testTheLastReadCountsWhicheverStoreViewItWasFor(): void
+    {
+        $this->gate->close([1], [], [1, 2], 1000);
+        $this->gate->noteRead(2, [1], 1010);
+        $this->gate->noteRead(1, [1], 1100);
+
+        $this->assertFalse($this->gate->isOpen(1199));
+        $this->assertTrue($this->gate->isOpen(1200));
     }
 
     public function testAReadOfOtherProductsOrOfAPartOnlyChangesNothing(): void

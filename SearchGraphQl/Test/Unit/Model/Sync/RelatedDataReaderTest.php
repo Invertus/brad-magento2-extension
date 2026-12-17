@@ -24,6 +24,9 @@ class RelatedDataReaderTest extends TestCase
     /** @var array<string, array<string, mixed>> table => condition => value */
     private array $wheres = [];
 
+    /** @var string[] Conditions of the joins */
+    private array $joins = [];
+
     public function testAStoreViewWithoutACategoryIndexTableShowsNoCategories(): void
     {
         $connection = $this->createMock(AdapterInterface::class);
@@ -40,12 +43,31 @@ class RelatedDataReaderTest extends TestCase
         );
     }
 
+    public function testACategoryIsReadAsTheStoreViewShowsIt(): void
+    {
+        $this->reader()->names(RelatedDataReader::CATEGORY, 3, [2]);
+
+        $conditions = implode(' ', $this->joins);
+        $this->assertStringContainsString('d_name.store_id = 0', $conditions);
+        $this->assertStringContainsString('s_name.store_id = 3', $conditions);
+    }
+
+    public function testOptionsOfDropdownsAndOfMultiselectsAreRead(): void
+    {
+        $this->reader()->shownBy(RelatedDataReader::OPTION, [10], 1);
+
+        $inputs = array_merge(...array_column($this->wheres, 'a.frontend_input IN (?)'));
+        $this->assertContains('select', $inputs);
+        $this->assertContains('multiselect', $inputs);
+    }
+
     public function testAProductsParentsUseItsTierPricesAndNotItsUrls(): void
     {
         $this->tables = ['url_rewrite' => [['owner' => '10', 'request_path' => 'a']]];
         $before = $this->rows();
         $this->assertSame(32, strlen($before));
         $this->assertSame(0, $this->wheres['url_rewrite']['redirect_type = ?'], 'a redirect is not the URL');
+        $this->assertSame(1, $this->wheres['url_rewrite']['store_id = ?']);
         $this->assertFalse(RelatedDataReader::movedForParents($before, $this->rows()));
 
         $this->tables['url_rewrite'] = [['owner' => '10', 'request_path' => 'b']];
@@ -59,13 +81,18 @@ class RelatedDataReaderTest extends TestCase
 
     private function rows(): string
     {
+        return $this->reader()->productRows([10], [1])[1][10];
+    }
+
+    private function reader(): RelatedDataReader
+    {
         $connection = $this->createMock(AdapterInterface::class);
         $connection->method('isTableExists')->willReturn(true);
         $connection->method('select')->willReturnCallback(function (): Select {
             $table = '';
             $select = $this->createMock(Select::class);
-            $select->method('from')->willReturnCallback(static function (string $name) use (&$table, $select): Select {
-                $table = $name;
+            $select->method('from')->willReturnCallback(static function ($name) use (&$table, $select): Select {
+                $table = is_array($name) ? (string)reset($name) : $name;
                 return $select;
             });
             $select->method('where')->willReturnCallback(
@@ -74,6 +101,14 @@ class RelatedDataReaderTest extends TestCase
                     return $select;
                 }
             );
+            foreach (['joinInner', 'joinLeft'] as $join) {
+                $select->method($join)->willReturnCallback(function ($name, string $condition) use ($select): Select {
+                    $this->joins[] = $condition;
+                    return $select;
+                });
+            }
+            $select->method('columns')->willReturnSelf();
+            $select->method('distinct')->willReturnSelf();
             $select->method('__toString')->willReturnCallback(static function () use (&$table): string {
                 return $table;
             });
@@ -82,11 +117,11 @@ class RelatedDataReaderTest extends TestCase
         $connection->method('fetchAll')->willReturnCallback(function (Select $select): array {
             return $this->tables[(string)$select] ?? [];
         });
+        $connection->method('fetchPairs')->willReturn([]);
         $resource = $this->createMock(ResourceConnection::class);
         $resource->method('getConnection')->willReturn($connection);
         $resource->method('getTableName')->willReturnArgument(0);
 
-        return (new RelatedDataReader($resource, $this->createMock(TableMaintainer::class)))
-            ->productRows([10], [1])[1][10];
+        return new RelatedDataReader($resource, $this->createMock(TableMaintainer::class));
     }
 }

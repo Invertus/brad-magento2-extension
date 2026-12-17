@@ -89,6 +89,17 @@ class CatalogCheckQueueTest extends TestCase
         $this->queue()->remove([1, 2], [10], ['t1']);
     }
 
+    public function testAcceptedDeletionsAreSent(): void
+    {
+        $this->connection->expects($this->once())->method('update')->with(
+            'bradsearch_catalog_check_queue',
+            ['deletion' => 2],
+            ['deletion = ?' => 1]
+        );
+
+        $this->queue()->acceptDeletions();
+    }
+
     /**
      * A run would pick the store view again and again and find nothing to send.
      */
