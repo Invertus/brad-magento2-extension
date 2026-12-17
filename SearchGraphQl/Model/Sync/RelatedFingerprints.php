@@ -34,6 +34,12 @@ class RelatedFingerprints
     public const STATES = [self::HELD => 'held', self::ACCEPTED => 'accepted'];
 
     /**
+     * Stored instead of a product's hash: BradSearch read the product while something it shows was not what the last
+     * check handled. Equal to no hash, so the next check sends the product.
+     */
+    public const READ = 'read';
+
+    /**
      * @var ResourceConnection
      */
     private ResourceConnection $resource;
@@ -120,6 +126,16 @@ class RelatedFingerprints
                 );
             }
         }
+    }
+
+    /**
+     * @param int $storeId
+     * @param int[] $productIds
+     * @return void
+     */
+    public function markRead(int $storeId, array $productIds): void
+    {
+        $this->save($storeId, self::PRODUCT, array_fill_keys($productIds, self::READ));
     }
 
     /**

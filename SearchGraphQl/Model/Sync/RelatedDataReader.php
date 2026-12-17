@@ -60,6 +60,16 @@ class RelatedDataReader
     private TableMaintainer $categoryIndexTables;
 
     /**
+     * @var array<string, int>
+     */
+    private array $categoryAttributeIds = [];
+
+    /**
+     * @var array<string, bool>
+     */
+    private array $tableExists = [];
+
+    /**
      * @param ResourceConnection $resource
      * @param TableMaintainer $categoryIndexTables
      */
@@ -74,15 +84,55 @@ class RelatedDataReader
      *
      * @param string $type One of NAMES
      * @param int $storeId
+     * @param int[]|null $ids Null for all
      * @return array<int, string> id => hash
      */
-    public function names(string $type, int $storeId): array
+    public function names(string $type, int $storeId, ?array $ids = null): array
     {
         if ($type === self::CATEGORY) {
-            return $this->categories($storeId);
+            return $this->categories($storeId, $ids);
         }
 
-        return $type === self::OPTION ? $this->options($storeId) : $this->attributes($storeId);
+        return $type === self::OPTION ? $this->options($storeId, $ids) : $this->attributes($storeId);
+    }
+
+    /**
+     * The categories or options these products show
+     *
+     * @param string $type One of NAMES
+     * @param int[] $productIds
+     * @param int $storeId
+     * @return int[]|null Null for attributes: there are few enough to compare all of them
+     */
+    public function shownBy(string $type, array $productIds, int $storeId): ?array
+    {
+        if ($type === self::ATTRIBUTE) {
+            return null;
+        }
+        if (empty($productIds)) {
+            return [];
+        }
+        if ($type === self::OPTION) {
+            $shown = [];
+            foreach ($this->optionsOf($productIds) as $optionIds) {
+                $shown += $optionIds;
+            }
+
+            return array_keys($shown);
+        }
+
+        $connection = $this->connection();
+        $table = $this->categoryIndexTables->getMainTable($storeId);
+        if (!$connection->isTableExists($table)) {
+            return [];
+        }
+
+        return array_map('intval', $connection->fetchCol(
+            $connection->select()
+                ->distinct()
+                ->from($table, ['category_id'])
+                ->where('product_id IN (?)', $productIds)
+        ));
     }
 
     /**
@@ -178,7 +228,8 @@ class RelatedDataReader
     private function rows(string $table, string $productColumn, array $columns, array $productIds, array $where = []): array
     {
         $connection = $this->connection();
-        if (!$connection->isTableExists($this->table($table))) {
+        $this->tableExists[$table] = $this->tableExists[$table] ?? $connection->isTableExists($this->table($table));
+        if (!$this->tableExists[$table]) {
             return [];
         }
 
@@ -214,21 +265,26 @@ class RelatedDataReader
 
     /**
      * @param int $storeId
+     * @param int[]|null $ids
      * @return array<int, string>
      */
-    private function categories(int $storeId): array
+    private function categories(int $storeId, ?array $ids): array
     {
         $connection = $this->connection();
         $select = $connection->select()->from(['e' => $this->table('catalog_category_entity')], ['entity_id']);
+        if ($ids !== null) {
+            $select->where('e.entity_id IN (?)', $ids);
+        }
         $parts = ['e.path', 'e.level'];
         foreach (self::CATEGORY_ATTRIBUTES as $code => $backendType) {
-            $attributeId = (int)$connection->fetchOne(
+            $this->categoryAttributeIds[$code] = $this->categoryAttributeIds[$code] ?? (int)$connection->fetchOne(
                 $connection->select()
                     ->from(['a' => $this->table('eav_attribute')], ['attribute_id'])
                     ->joinInner(['t' => $this->table('eav_entity_type')], 't.entity_type_id = a.entity_type_id', [])
                     ->where('t.entity_type_code = ?', 'catalog_category')
                     ->where('a.attribute_code = ?', $code)
             );
+            $attributeId = $this->categoryAttributeIds[$code];
             foreach (['d' => 0, 's' => $storeId] as $alias => $scope) {
                 $select->joinLeft(
                     ["{$alias}_$code" => $this->table('catalog_category_entity_' . $backendType)],
@@ -245,25 +301,28 @@ class RelatedDataReader
 
     /**
      * @param int $storeId
+     * @param int[]|null $ids
      * @return array<int, string>
      */
-    private function options(int $storeId): array
+    private function options(int $storeId, ?array $ids): array
     {
         $values = $this->table('eav_attribute_option_value');
+        $select = $this->connection()->select()
+            ->from(['o' => $this->table('eav_attribute_option')], ['option_id'])
+            ->joinInner(['a' => $this->table('eav_attribute')], 'a.attribute_id = o.attribute_id', [])
+            ->joinInner(['t' => $this->table('eav_entity_type')], 't.entity_type_id = a.entity_type_id', [])
+            ->joinLeft(['d' => $values], 'd.option_id = o.option_id AND d.store_id = 0', [])
+            ->joinLeft(['s' => $values], 's.option_id = o.option_id AND s.store_id = ' . $storeId, [])
+            ->where('t.entity_type_code = ?', 'catalog_product')
+            ->columns(['hash' => $this->md5([
+                'o.sort_order',
+                "IFNULL(IF(s.value_id IS NOT NULL, s.value, d.value), '')",
+            ])]);
+        if ($ids !== null) {
+            $select->where('o.option_id IN (?)', $ids);
+        }
 
-        return $this->hashes(
-            $this->connection()->select()
-                ->from(['o' => $this->table('eav_attribute_option')], ['option_id'])
-                ->joinInner(['a' => $this->table('eav_attribute')], 'a.attribute_id = o.attribute_id', [])
-                ->joinInner(['t' => $this->table('eav_entity_type')], 't.entity_type_id = a.entity_type_id', [])
-                ->joinLeft(['d' => $values], 'd.option_id = o.option_id AND d.store_id = 0', [])
-                ->joinLeft(['s' => $values], 's.option_id = o.option_id AND s.store_id = ' . $storeId, [])
-                ->where('t.entity_type_code = ?', 'catalog_product')
-                ->columns(['hash' => $this->md5([
-                    'o.sort_order',
-                    "IFNULL(IF(s.value_id IS NOT NULL, s.value, d.value), '')",
-                ])])
-        );
+        return $this->hashes($select);
     }
 
     /**
@@ -308,8 +367,23 @@ class RelatedDataReader
      */
     private function productsWithOptions(array $optionIds, array $productIds): array
     {
-        $connection = $this->connection();
         $options = array_flip($optionIds);
+
+        return array_keys(array_filter(
+            $this->optionsOf($productIds),
+            static function (array $shown) use ($options): bool {
+                return array_intersect_key($shown, $options) !== [];
+            }
+        ));
+    }
+
+    /**
+     * @param int[] $productIds
+     * @return array<int, array<int, int>> product id => its option ids as keys
+     */
+    private function optionsOf(array $productIds): array
+    {
+        $connection = $this->connection();
         $found = [];
         foreach ($this->attributesByType(['select', 'multiselect']) as $type => $attributeIds) {
             foreach ($connection->fetchAll(
@@ -319,13 +393,13 @@ class RelatedDataReader
                     ->where('attribute_id IN (?)', $attributeIds)
                     ->where('value IS NOT NULL')
             ) as $row) {
-                if (array_intersect_key(array_flip(explode(',', (string)$row['value'])), $options) !== []) {
-                    $found[(int)$row['entity_id']] = true;
-                }
+                $productId = (int)$row['entity_id'];
+                $found[$productId] = ($found[$productId] ?? [])
+                    + array_flip(array_map('intval', explode(',', (string)$row['value'])));
             }
         }
 
-        return array_keys($found);
+        return $found;
     }
 
     /**

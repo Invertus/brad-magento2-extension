@@ -139,6 +139,8 @@
         <arguments>
             <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\DebugLogger</argument>
             <argument name="stockChangelogReader" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\StockChangelogReader</argument>
+            <!-- Built only where the catalog check sends: it needs Magento's tax calculation. -->
+            <argument name="relatedData" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\RelatedDataComparison\Proxy</argument>
         </arguments>
     </type>
 

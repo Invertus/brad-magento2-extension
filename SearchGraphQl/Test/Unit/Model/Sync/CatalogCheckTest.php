@@ -208,6 +208,22 @@ class CatalogCheckTest extends TestCase
         $this->assertSame(['queue 1 20 forced', 'save 1 product 20'], $this->writes);
     }
 
+    /**
+     * The rename is undone, so no name differs any more; BradSearch read the product before that.
+     */
+    public function testAProductReadWhileANameWasAnotherIsSentThoughTheNameIsBack(): void
+    {
+        $this->names['category'] = $this->storedNames['category'] = [3 => 'right'];
+        $this->rows = [10 => 'url a', 20 => 'url b'];
+        $this->storedNames['product'] = [10 => 'url a', 20 => RelatedFingerprints::READ];
+        $check = $this->check([10, 20], [1 => [10, 20]]);
+        $this->changed([]);
+
+        $check->check([1], [1], []);
+
+        $this->assertSame(['queue 1 20 forced', 'save 1 product 20'], $this->writes);
+    }
+
     public function testTheFirstCheckOfAStoreViewOnlyStoresWhatItHasNotSeen(): void
     {
         $this->seen = false;

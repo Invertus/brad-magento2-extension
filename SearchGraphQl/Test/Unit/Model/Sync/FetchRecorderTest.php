@@ -13,6 +13,7 @@ use BradSearch\SearchGraphQl\Model\Sync\FetchGate;
 use BradSearch\SearchGraphQl\Model\Sync\FetchRecorder;
 use BradSearch\SearchGraphQl\Model\Sync\HeldProducts;
 use BradSearch\SearchGraphQl\Model\Sync\ProductRelations;
+use BradSearch\SearchGraphQl\Model\Sync\RelatedDataComparison;
 use BradSearch\SearchGraphQl\Model\Sync\ResendProducts;
 use BradSearch\SearchGraphQl\Model\Sync\StockStatusSnapshot;
 use BradSearch\SearchGraphQl\Model\Sync\WebhookNotifier;
@@ -55,6 +56,9 @@ class FetchRecorderTest extends TestCase
     /** @var FetchGate&MockObject */
     private $fetchGate;
 
+    /** @var RelatedDataComparison&MockObject */
+    private $relatedData;
+
     /** @var int[] Store views whose nightly check sends */
     private array $sending = [];
 
@@ -81,6 +85,7 @@ class FetchRecorderTest extends TestCase
         $this->snapshot->method('isAvailable')->willReturn(true);
         $this->snapshot->method('changedAmong')->willReturn([]);
         $this->fetchGate = $this->createMock(FetchGate::class);
+        $this->relatedData = $this->createMock(RelatedDataComparison::class);
     }
 
     public function testTheCatalogCheckIsToldOfABatchReadAndOfAFullSyncPage(): void
@@ -418,6 +423,9 @@ class FetchRecorderTest extends TestCase
                 $compared[] = [$storeId, $productIds];
             }
         );
+        // Once: the settings a request has read are the ones it calculates every product with.
+        $this->relatedData->expects($this->once())->method('settingsDiffer')->with(1)->willReturn(true);
+        $this->relatedData->expects($this->exactly(2))->method('markIfOther')->with(1, [10, 11], [20, 21], true);
         $recorder = $this->recorder();
 
         $recorder->compare(2, [10]);
@@ -429,14 +437,54 @@ class FetchRecorderTest extends TestCase
         $this->assertSame([[1, [10, 11, 20, 21]], [1, [10, 11, 20, 21]]], $compared);
     }
 
-    private function recorder(): FetchRecorder
+    /**
+     * A module that takes a product out of the page after load leaves the range without an end. Comparing it to the
+     * end of the catalog took a minute a page.
+     */
+    public function testAPageWithoutAnEndIsComparedOnlyUpToWhereItEnds(): void
+    {
+        $this->sending = [1];
+        $select = $this->createMock(Select::class);
+        $select->method('from')->willReturnSelf();
+        $where = [];
+        $select->method('where')->willReturnCallback(static function (string $condition, $value) use (&$where, $select): Select {
+            $where[] = [$condition, $value];
+            return $select;
+        });
+        $this->connection = $this->createMock(AdapterInterface::class);
+        $this->connection->method('select')->willReturn($select);
+        $this->connection->method('fetchCol')->willReturn(['5', '6']);
+        $this->changelogReader->expects($this->once())->method('getProductsChangedAfterInRange')->with(400, 4, null);
+        $this->changeFilter->expects($this->once())->method('forgetIfOther')->with([5, 6], 1);
+        $recorder = $this->recorder();
+
+        $recorder->recordRange(1, [400, null], 4, null, true, 9);
+        $recorder->flush();
+
+        $this->assertSame([['entity_id > ?', 4], ['entity_id <= ?', 9]], $where);
+    }
+
+    public function testAReadIsAnsweredThoughTheStoreViewsToCompareAreNotKnown(): void
+    {
+        $stores = $this->createMock(CatalogCheckStores::class);
+        $stores->expects($this->once())->method('sending')->willThrowException(new \RuntimeException('gone away'));
+
+        $recorder = $this->recorder($stores);
+
+        $this->assertFalse($recorder->isCompared(1));
+        $this->assertFalse($recorder->isCompared(1));
+    }
+
+    private function recorder(?CatalogCheckStores $stores = null): FetchRecorder
     {
         $resource = $this->createMock(ResourceConnection::class);
         $resource->method('getConnection')->willReturn($this->connection);
         $resource->method('getTableName')->willReturnArgument(0);
 
-        $stores = $this->createMock(CatalogCheckStores::class);
-        $stores->method('sending')->willReturn($this->sending);
+        if ($stores === null) {
+            $stores = $this->createMock(CatalogCheckStores::class);
+            $stores->method('sending')->willReturn($this->sending);
+        }
 
         return new FetchRecorder(
             $resource,
@@ -450,7 +498,8 @@ class FetchRecorderTest extends TestCase
             $this->relations,
             $this->snapshot,
             $this->fetchGate,
-            $stores
+            $stores,
+            $this->relatedData
         );
     }
 }

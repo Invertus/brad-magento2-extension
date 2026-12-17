@@ -240,12 +240,19 @@ class BradProducts implements ResolverInterface
             if ($namedIds !== null) {
                 $this->fetchRecorder->record($storeId, $syncCursor, array_merge($namedIds, $fetchedIds));
             } else {
+                $lastId = $rangeHasEnd && count($fetchedIds) === $pageSize ? max($fetchedIds) : null;
+                $compareToId = null;
+                if ($lastId === null && $this->fetchRecorder->isCompared($storeId)) {
+                    // Nothing there: the last page, which stands for every product after it.
+                    $compareToId = $this->idBefore($collection, ($currentPage + 1) * $pageSize);
+                }
                 $this->fetchRecorder->recordRange(
                     $storeId,
                     $syncCursor,
                     $previousLastId ?? 0,
-                    $rangeHasEnd && count($fetchedIds) === $pageSize ? max($fetchedIds) : null,
-                    $pageSize > 1
+                    $lastId,
+                    $pageSize > 1,
+                    $compareToId
                 );
             }
         }
@@ -286,21 +293,41 @@ class BradProducts implements ResolverInterface
      */
     private function previousPageLastId(Collection $collection, int $offset): int
     {
-        $select = clone $collection->getSelect();
-        $select->reset(Select::COLUMNS)
-            ->reset(Select::LIMIT_COUNT)
-            ->reset(Select::LIMIT_OFFSET)
-            ->columns('e.entity_id')
-            ->limit(1, $offset - 1);
-        $id = $collection->getConnection()->fetchOne($select);
-        if ($id !== false && $id !== null) {
-            return (int)$id;
+        $id = $this->idBefore($collection, $offset);
+        if ($id !== null) {
+            return $id;
         }
 
         // Past the end: this page stands for every id after the collection's last product.
-        $select->reset(Select::ORDER)->reset(Select::LIMIT_OFFSET)->order('e.entity_id DESC')->limit(1);
+        $select = $this->idSelect($collection)->reset(Select::ORDER)->order('e.entity_id DESC')->limit(1);
 
         return (int)$collection->getConnection()->fetchOne($select);
+    }
+
+    /**
+     * @param Collection $collection
+     * @param int $offset
+     * @return int|null The id the collection now has just before $offset, null when it ends earlier
+     */
+    private function idBefore(Collection $collection, int $offset): ?int
+    {
+        $id = $collection->getConnection()->fetchOne($this->idSelect($collection)->limit(1, $offset - 1));
+
+        return $id === false || $id === null ? null : (int)$id;
+    }
+
+    /**
+     * @param Collection $collection
+     * @return Select
+     */
+    private function idSelect(Collection $collection): Select
+    {
+        $select = clone $collection->getSelect();
+
+        return $select->reset(Select::COLUMNS)
+            ->reset(Select::LIMIT_COUNT)
+            ->reset(Select::LIMIT_OFFSET)
+            ->columns('e.entity_id');
     }
 
     private function buildItem(Product $product, int $storeId): array

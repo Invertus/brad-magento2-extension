@@ -190,6 +190,36 @@ class BradProductsResolveTest extends TestCase
         $this->assertSame([5], array_column($result['items'], 'entity_id'));
     }
 
+    /**
+     * The page's own last id is looked up, so the products a module or a status left out of it are compared and the
+     * rest of the catalog is not.
+     */
+    public function testAShortPageIsComparedUpToItsOwnLastRow(): void
+    {
+        $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
+        $this->fetchRecorder->method('isCompared')->with(1)->willReturn(true);
+        $this->priceCalculator->method('calculate')->willReturn(null);
+        $this->collectionYields([$this->product(4), $this->product(5)]);
+        $limits = $this->previousLastLookupReturns('4', '9');
+        $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 4, null, true, 9);
+
+        $this->resolve(['pageSize' => 2, 'currentPage' => 1]);
+
+        $this->assertSame([[3, 1], [1, 1], [1, 3]], $limits->getArrayCopy());
+    }
+
+    public function testTheLastPageIsComparedToTheEndOfTheCatalog(): void
+    {
+        $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
+        $this->fetchRecorder->method('isCompared')->willReturn(true);
+        $this->priceCalculator->method('calculate')->willReturn(null);
+        $this->collectionYields([$this->product(4), $this->product(5)]);
+        $this->previousLastLookupReturns('4', false);
+        $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 4, null, true, null);
+
+        $this->resolve(['pageSize' => 2, 'currentPage' => 1]);
+    }
+
     public function testAProductIsKeptWhenThePreviousPagesLastOneWasTakenOutAfterLoad(): void
     {
         $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
