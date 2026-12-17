@@ -28,11 +28,18 @@ class ChangeFilter
     private const BATCH_SIZE = 1000;
 
     /**
-     * A stored value is the first part of the hash and a part that is new at every write, so a write can tell
-     * that another run wrote in between even when the hash is the same again. Values stored before the second
-     * part existed are the whole hash and still compare equal.
+     * A stored value has three parts: the start of the product's hash, the start of the hash of what its parents
+     * take from it, and a part that is new at every write, so a write can tell that another run wrote in between
+     * even when the hashes are the same again. Values stored before the parts existed are the whole first hash: they
+     * still compare equal, and once such a product changes its parents count as changed too.
      */
-    private const HASH_LENGTH = 48;
+    private const HASH_LENGTH = 32;
+    private const PARENTS_HASH_LENGTH = 16;
+
+    /**
+     * What a price is made of and whether the product is for sale, besides what the attribute providers name
+     */
+    private const PRICE_ATTRIBUTES = ['price', 'special_price', 'tax_class_id', 'status'];
 
     /**
      * To raise with any change to what every product's hash is made of
@@ -44,6 +51,7 @@ class ChangeFilter
      */
     private const SENDING = 'sending:';
     private const CLAIM_LENGTH = 40;
+    private const CLAIMED_LENGTH = 24;
     private const UNKNOWN = 'unknown:';
 
     /**
@@ -139,9 +147,10 @@ class ChangeFilter
      *
      * @param array<int, int[]> $productIdsByStore store id => changelog product ids
      * @param array<int, int[]> $forcedByStore store id => product ids to count as changed whatever their hash
-     * @return array<int, array{changed: int[], moved: int[], hashes: array<int, string>, stored: array<int, string|null>}>
-     *         store id => changed ids, the ones of them whose hash is not the stored one, their new hashes to
-     *         pass to store() once BradSearch has accepted them, and the values read, to pass to claim()
+     * @return array<int, array{changed: int[], moved: int[], moved_for_parents: int[], hashes: array<int, string>, stored: array<int, string|null>}>
+     *         store id => changed ids, the ones of them whose hash is not the stored one, the ones of those where
+     *         something moved that a parent's price or stock comes from, their new hashes to pass to store() once
+     *         BradSearch has accepted them, and the values read, to pass to claim()
      */
     public function filter(array $productIdsByStore, array $forcedByStore = []): array
     {
@@ -163,14 +172,27 @@ class ChangeFilter
             return array_values(array_unique($dates));
         }, $ruleDates);
 
-        $providerCodes = $this->providerCodes($storeIds);
+        // Per store view: one view's hash must not depend on which others are hashed with it.
+        $providerCodes = array_map([$this, 'providerCodes'], array_combine($storeIds, $storeIds));
+        $allCodes = array_values(array_unique(array_merge([], ...array_values($providerCodes))));
         $attributeIds = $this->reader->getAttributeIdsByType(
-            array_values(array_unique(array_merge($this->attributeCodes, $providerCodes)))
+            array_values(array_unique(array_merge($this->attributeCodes, $allCodes)))
         );
-        // A price calculator may read these from the default-scope product or from the website's default store
-        // view, so a change there counts even when the store view has its own value.
-        $defaultScopeIds = empty($providerCodes) ? [] : $this->reader->getAttributeIds($providerCodes);
-        $defaultViews = empty($defaultScopeIds) ? [] : $this->defaultViews($storeIds);
+        $ownIds = [];
+        $defaultScopeIds = [];
+        $read = [];
+        foreach ($providerCodes as $storeId => $codes) {
+            $key = implode('|', $codes);
+            // A price calculator may read these from the default-scope product or from the website's default store
+            // view, so a change there counts even when the store view has its own value.
+            $read[$key] = $read[$key] ?? [
+                array_diff($allCodes, $codes) === [] ? null : $this->attributeIdsWith($codes),
+                empty($codes) ? [] : $this->reader->getAttributeIds($codes),
+            ];
+            [$ownIds[$storeId], $defaultScopeIds[$storeId]] = $read[$key];
+        }
+        $defaultViews = $this->defaultViews(array_keys(array_filter($defaultScopeIds)));
+        $priceIds = null;
 
         $wanted = [];
         $allIds = [];
@@ -179,7 +201,13 @@ class ChangeFilter
             $productIds = array_map('intval', $productIds);
             $wanted[(int)$storeId] = array_flip($productIds);
             $allIds[] = $productIds;
-            $result[(int)$storeId] = ['changed' => [], 'moved' => [], 'hashes' => [], 'stored' => []];
+            $result[(int)$storeId] = [
+                'changed' => [],
+                'moved' => [],
+                'moved_for_parents' => [],
+                'hashes' => [],
+                'stored' => [],
+            ];
         }
         $allIds = array_values(array_unique(array_merge([], ...$allIds)));
 
@@ -206,15 +234,34 @@ class ChangeFilter
                         $storeId,
                         $websiteId,
                         $date,
-                        $defaultScopeIds,
-                        $defaultViews[$storeId] ?? 0
+                        $defaultScopeIds[$storeId],
+                        $defaultViews[$storeId] ?? 0,
+                        $ownIds[$storeId]
                     );
                     $value = $stored[$storeId][$productId] ?? null;
                     $moved = $value === null || strncmp($value, $hash, self::HASH_LENGTH) !== 0;
-                    if ($moved || isset($forced[$storeId][$productId])) {
-                        $result[$storeId]['changed'][] = $productId;
-                        $result[$storeId]['hashes'][$productId] = $hash;
-                        $result[$storeId]['stored'][$productId] = $value;
+                    if (!$moved && !isset($forced[$storeId][$productId])) {
+                        continue;
+                    }
+
+                    $priceIds = $priceIds ?? $this->reader->getAttributeIds(self::PRICE_ATTRIBUTES);
+                    $forParents = (string)substr($this->hasher->hashForParents(
+                        $state,
+                        $productId,
+                        $storeId,
+                        $websiteId,
+                        $date,
+                        array_flip(array_merge($priceIds, $defaultScopeIds[$storeId])),
+                        $defaultScopeIds[$storeId],
+                        $defaultViews[$storeId] ?? 0
+                    ), 0, self::PARENTS_HASH_LENGTH);
+                    $result[$storeId]['changed'][] = $productId;
+                    $result[$storeId]['hashes'][$productId] = substr($hash, 0, self::HASH_LENGTH) . $forParents;
+                    $result[$storeId]['stored'][$productId] = $value;
+                    if ($moved
+                        && (string)substr((string)$value, self::HASH_LENGTH, self::PARENTS_HASH_LENGTH) !== $forParents
+                    ) {
+                        $result[$storeId]['moved_for_parents'][] = $productId;
                     }
                     if ($moved) {
                         $result[$storeId]['moved'][] = $productId;
@@ -280,7 +327,7 @@ class ChangeFilter
 
         foreach (array_chunk($hashes, self::BATCH_SIZE, true) as $batch) {
             $values = array_map(static function (string $hash) use ($stamp): string {
-                return substr($hash, 0, self::HASH_LENGTH) . $stamp;
+                return $hash . $stamp;
             }, $batch);
             $connection->update(
                 $table,
@@ -387,7 +434,7 @@ class ChangeFilter
      */
     private function claimed(string $hash): string
     {
-        return (string)substr($hash, 0, 64 - self::CLAIM_LENGTH);
+        return (string)substr($hash, 0, self::CLAIMED_LENGTH);
     }
 
     /**
@@ -471,19 +518,28 @@ class ChangeFilter
     }
 
     /**
-     * @param int[] $storeIds
+     * @param int $storeId
      * @return string[]
      */
-    private function providerCodes(array $storeIds): array
+    private function providerCodes(int $storeId): array
     {
         $codes = [];
         foreach ($this->attributeProviders as $provider) {
-            foreach ($storeIds as $storeId) {
-                $codes[] = $provider->getAttributeCodes($storeId);
-            }
+            $codes[] = $provider->getAttributeCodes($storeId);
         }
 
         return array_values(array_unique(array_merge([], ...$codes)));
+    }
+
+    /**
+     * @param string[] $codes One store view's provider codes
+     * @return array<int, mixed> As keys, the ids of the attributes its hash is made of
+     */
+    private function attributeIdsWith(array $codes): array
+    {
+        return array_flip(array_merge([], ...array_values($this->reader->getAttributeIdsByType(
+            array_values(array_unique(array_merge($this->attributeCodes, $codes)))
+        ))));
     }
 
     /**

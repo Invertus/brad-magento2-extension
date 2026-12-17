@@ -289,14 +289,126 @@ class ChangeFilterTest extends TestCase
         $provider->method('getAttributeCodes')->willReturnMap([[1, ['weight', 'length_1']], [2, ['weight']]]);
 
         $reader = $this->createMock(ProductStateReader::class);
-        $reader->expects($this->once())->method('getAttributeIdsByType')
-            ->with(['name', 'status', 'weight', 'length_1'])
-            ->willReturn([]);
+        $asked = [];
+        $reader->method('getAttributeIdsByType')->willReturnCallback(static function (array $codes) use (&$asked): array {
+            $asked[] = $codes;
+            return [];
+        });
         $reader->method('read')->willReturn([]);
         $this->reader = $reader;
 
         $this->filter(['name' => 'name', 'status' => 'status'], ['shipping' => $provider])
             ->filter([1 => [10], 2 => [10]]);
+
+        // What is read for both, then what store view 2's own hash is made of.
+        $this->assertSame([['name', 'status', 'weight', 'length_1'], ['name', 'status', 'weight']], $asked);
+    }
+
+    /**
+     * Verkter's adapter names special_price only for the store views that take it from the default store view.
+     * The nightly check hashes every store view together, a read by BradSearch one alone.
+     */
+    public function testAStoreViewsHashIsTheSameWhicheverStoreViewsAreHashedWithIt(): void
+    {
+        $provider = $this->createMock(ProductHashAttributeProviderInterface::class);
+        $provider->method('getAttributeCodes')->willReturnMap([[1, ['price', 'special_price']], [2, ['price']]]);
+        $ids = ['name' => 73, 'price' => 77, 'special_price' => 78, 'weight' => 80];
+        $this->reader = $this->createMock(ProductStateReader::class);
+        $this->reader->method('getAttributeIds')->willReturnCallback(static function (array $codes) use ($ids): array {
+            return array_values(array_intersect_key($ids, array_flip($codes)));
+        });
+        $this->reader->method('getAttributeIdsByType')->willReturnCallback(static function (array $codes) use ($ids): array {
+            return ['varchar' => [73], 'decimal' => array_values(array_intersect_key($ids, array_flip($codes)))];
+        });
+        $values = [73 => [0 => 'a'], 77 => [0 => '100'], 78 => [0 => '80']];
+        $this->reader->method('read')->willReturnCallback(
+            static function (array $productIds, array $storeIds, array $byType) use (&$values): array {
+                return ['attributes' => [10 => array_intersect_key($values, array_flip(array_merge(...array_values($byType))))]];
+            }
+        );
+        $filter = $this->filter([], ['prices' => $provider]);
+        $together = $filter->filter([1 => [10], 2 => [10]]);
+        $this->stored = [1 => $together[1]['hashes'], 2 => $together[2]['hashes']];
+
+        $this->assertSame([], $filter->filter([1 => [10]])[1]['changed']);
+        $this->assertSame([], $filter->filter([2 => [10]])[2]['changed']);
+
+        $values[78] = [0 => '70'];
+        $result = $filter->filter([1 => [10], 2 => [10]]);
+        $this->assertSame([[10], []], [$result[1]['changed'], $result[2]['changed']]);
+        $values[73] = [0 => 'b'];
+        $this->assertSame([10], $filter->filter([2 => [10]])[2]['changed'], 'An attribute no provider names');
+    }
+
+    /**
+     * A bundle's price and stock come from its parts, their names and texts do not reach it.
+     *
+     * @dataProvider childChanges
+     * @param array<string, mixed> $change
+     */
+    public function testOnlyWhatAParentsPriceOrStockComesFromCountsForTheParents(array $change, bool $forParents): void
+    {
+        $provider = $this->createMock(ProductHashAttributeProviderInterface::class);
+        $provider->method('getAttributeCodes')->willReturn(['weight']);
+        $ids = ['price' => 77, 'special_price' => 78, 'weight' => 80, 'tax_class_id' => 132, 'status' => 97];
+        $state = [
+            'entity' => [10 => ['sku' => 'a', 'type_id' => 'simple', 'attribute_set_id' => '4']],
+            'attributes' => [10 => array_fill_keys(array_merge([73], $ids), [0 => 'a'])],
+            'specialDates' => [10 => ['from' => [0 => '2026-11-12 00:00:00']]],
+        ];
+        $this->reader = $this->createMock(ProductStateReader::class);
+        $this->reader->method('getAttributeIdsByType')->willReturn(['varchar' => [73]]);
+        $this->reader->method('getAttributeIds')->willReturnCallback(static function (array $codes) use ($ids): array {
+            return array_values(array_intersect_key($ids, array_flip($codes)));
+        });
+        $this->reader->method('read')->willReturnCallback(static function () use (&$state): array {
+            return $state;
+        });
+        $filter = $this->filter([], ['shipping' => $provider]);
+        $first = $filter->filter([1 => [10]])[1];
+        $this->assertSame([10], $first['moved_for_parents'], 'Nothing stored');
+        $this->stored[1] = $first['hashes'];
+        $this->assertSame([], $filter->filter([1 => [10]], [1 => [10]])[1]['moved_for_parents'], 'Only forced');
+
+        $this->specialPriceApplies = !empty($change['special']);
+        unset($change['special']);
+        $state = array_replace_recursive($state, $change);
+        $result = $filter->filter([1 => [10]])[1];
+
+        $this->assertSame([10], $result['moved']);
+        $this->assertSame($forParents ? [10] : [], $result['moved_for_parents']);
+        // Sent before the second part existed, taken by a push that failed, or forgotten: not known, so it counts.
+        foreach ([str_repeat('0', 64), 'sending:' . str_repeat('a', 56), 'unknown:' . str_repeat('a', 32)] as $value) {
+            $this->stored[1] = [10 => $value];
+            $this->assertSame([10], $filter->filter([1 => [10]])[1]['moved_for_parents']);
+        }
+    }
+
+    /**
+     * @return array<string, array{0: array<string, mixed>, 1: bool}>
+     */
+    public static function childChanges(): array
+    {
+        $attribute = static function (int $id, int $storeId = 0): array {
+            return ['attributes' => [10 => [$id => [$storeId => 'b']]]];
+        };
+
+        return [
+            'name' => [$attribute(73), false],
+            'sku' => [['entity' => [10 => ['sku' => 'b']]], false],
+            'categories' => [['categories' => [10 => ['5']], 'categoryIndex' => [10 => [1 => ['5']]]], false],
+            'price' => [$attribute(77), true],
+            'price of the store view' => [$attribute(77, 1), true],
+            'special price' => [$attribute(78), true],
+            'tax class' => [$attribute(132), true],
+            'status' => [$attribute(97), true],
+            'an attribute the price calculator names' => [$attribute(80), true],
+            'special price starts' => [['special' => true], true],
+            'catalog rule price' => [['rules' => [10 => [1 => ['2026-11-11' => '9.00']]]], true],
+            'stock' => [['stock' => [10 => ['0|1']]], true],
+            'website' => [['websites' => [10 => ['1']]], true],
+            'type' => [['entity' => [10 => ['type_id' => 'virtual']]], true],
+        ];
     }
 
     public function testProviderAttributesAreAlsoHashedAtDefaultScope(): void
@@ -306,9 +418,9 @@ class ChangeFilterTest extends TestCase
         $this->reader = $this->createMock(ProductStateReader::class);
         $this->reader->method('getAttributeIdsByType')->willReturn([]);
         $this->reader->method('read')->willReturn([]);
-        $this->reader->expects($this->once())->method('getAttributeIds')
-            ->with(['weight', 'tax_class_id'])
-            ->willReturn([80, 132]);
+        $this->reader->method('getAttributeIds')->willReturnCallback(static function (array $codes): array {
+            return $codes === ['weight', 'tax_class_id'] ? [80, 132] : [];
+        });
 
         $defaultScopeIds = [];
         $hasher = $this->createMock(ProductStateHasher::class);
@@ -326,9 +438,11 @@ class ChangeFilterTest extends TestCase
 
     public function testWithoutProvidersNothingIsHashedAtDefaultScope(): void
     {
-        $this->reader->expects($this->never())->method('getAttributeIds');
+        $hasher = $this->createMock(ProductStateHasher::class);
+        $hasher->expects($this->once())->method('hash')
+            ->with($this->anything(), 10, 1, 1, '2026-11-11', [], 0, null)->willReturn('h');
 
-        $this->filter(['name' => 'name'])->filter([1 => [10]]);
+        $this->filter(['name' => 'name'], [], $hasher)->filter([1 => [10]]);
     }
 
     public function testAProviderOfTheWrongTypeIsRejected(): void
@@ -343,10 +457,17 @@ class ChangeFilterTest extends TestCase
         $this->catalog = [10 => ['sku' => 'a'], 11 => ['sku' => 'b'], 12 => ['sku' => 'c']];
         $filter = $this->filter();
         $hashes = $filter->filter([1 => [10, 11, 12]])[1]['hashes'];
+        $before = (new ProductStateHasher())->hash(
+            ['entity' => $this->catalog, 'specialActive' => []],
+            10,
+            1,
+            1,
+            '2026-11-11'
+        );
         // As stored before this version, as stored now, and claimed by a push.
         $this->stored[1] = [
-            10 => $hashes[10],
-            11 => substr($hashes[11], 0, 48) . 'ffffffffffffffff',
+            10 => $before,
+            11 => $hashes[11] . 'ffffffffffffffff',
             12 => 'sending:' . str_repeat('a', 32),
         ];
 
@@ -381,7 +502,7 @@ class ChangeFilterTest extends TestCase
         );
         $filter = $this->filter();
 
-        $claim = $filter->claim([10 => 'read', 11 => null], [10 => str_repeat('g', 64), 11 => str_repeat('h', 64)], 7);
+        $claim = $filter->claim([10 => 'read', 11 => null], [10 => str_repeat('g', 48), 11 => str_repeat('h', 48)], 7);
         $this->assertNotSame($claim, $filter->claim([10 => 'read'], [10 => 'x'], 7));
         $this->assertSame(['store_id' => 7, 'product_id' => 10, 'hash' => $claim . str_repeat('g', 24)], $claimed[0][0][0]);
         $this->assertStringStartsWith(
@@ -389,7 +510,7 @@ class ChangeFilterTest extends TestCase
             $claimed[0][1]
         );
 
-        $filter->store([10 => str_repeat('g', 64)], 7, $claim);
+        $filter->store([10 => str_repeat('g', 48)], 7, $claim);
         $this->assertMatchesRegularExpression(
             "/^IF\(LEFT\(hash, 40\) = '$claim', CASE product_id WHEN 10 THEN 'g{48}[0-9a-f]{16}' END, 'unknown:[0-9a-f]{32}'\)$/",
             $stored[0][0]
