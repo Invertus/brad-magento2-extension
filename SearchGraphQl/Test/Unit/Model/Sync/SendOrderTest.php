@@ -67,4 +67,20 @@ class SendOrderTest extends TestCase
         $this->order->failed('a', 0);
         $this->assertSame(1, $this->order->next([1 => 'a'], 600));
     }
+
+    /**
+     * A store view BradSearch does not read, next to one it does, at the same BradSearch store
+     */
+    public function testAStoreViewCanRestOnItsOwn(): void
+    {
+        $this->order->failed('2', 0);
+
+        $this->assertSame([false, true], [$this->order->isResting('1', 599), $this->order->isResting('2', 599)]);
+        $this->assertFalse($this->order->isResting('2', 600));
+        $this->assertSame(1, $this->order->next([1 => 'a', 2 => 'a'], 599));
+        $this->assertNull($this->order->next([2 => 'a'], 599));
+
+        $this->order->succeeded('2');
+        $this->assertSame(2, $this->order->next([2 => 'a'], 1));
+    }
 }

@@ -170,7 +170,8 @@ class CatalogCheckQueue
      * @param int $afterId Go on after this product, and from the start when there is none
      * @param int[] $storeIds Store views BradSearch reads together, $storeId among them
      * @param int $limit
-     * @return array<int, array<int, array{forced: bool, token: string}>> store id => product id => its mark
+     * @return array<int, array<int, array{forced: bool, deleted: bool, token: string}>> store id => product id => its
+     *         mark
      */
     public function next(int $storeId, int $afterId, array $storeIds, int $limit): array
     {
@@ -192,7 +193,7 @@ class CatalogCheckQueue
         $next = [];
         foreach ($connection->fetchAll(
             $connection->select()
-                ->from($this->table(), ['store_id', 'product_id', 'forced', 'token'])
+                ->from($this->table(), ['store_id', 'product_id', 'forced', 'deletion', 'token'])
                 ->where('store_id IN (?)', $storeIds)
                 ->where('product_id IN (?)', $productIds)
                 ->where('deletion IN (?)', [self::NO_DELETION, self::ALLOWED])
@@ -200,6 +201,7 @@ class CatalogCheckQueue
         ) as $row) {
             $next[(int)$row['store_id']][(int)$row['product_id']] = [
                 'forced' => (bool)$row['forced'],
+                'deleted' => (int)$row['deletion'] === self::ALLOWED,
                 'token' => (string)$row['token'],
             ];
         }

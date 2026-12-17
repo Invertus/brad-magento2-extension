@@ -38,7 +38,7 @@ class SendCheckedProductsTest extends TestCase
 
     private FetchGate $gate;
 
-    /** @var array<int, array<int, array{forced: bool, token: string}>> store id => product id => its mark */
+    /** @var array<int, array<int, array{forced: bool, deleted: bool, token: string}>> store id => product id => its mark */
     private array $queued = [];
 
     /** @var array<int, int[]> child id => parent ids */
@@ -57,9 +57,15 @@ class SendCheckedProductsTest extends TestCase
 
     private bool $read = true;
 
+    /** @var int[]|null Store views BradSearch reads a batch for, null for all */
+    private ?array $readers = null;
+
+    private SendOrder $order;
+
     protected function setUp(): void
     {
         $this->gate = new FetchGate($this->flagManager());
+        $this->order = new SendOrder($this->flagManager());
         $this->answer = static function (): bool {
             return true;
         };
@@ -85,7 +91,9 @@ class SendCheckedProductsTest extends TestCase
             $this->assertFalse($this->gate->isOpen(time()), 'BradSearch can start reading before the push returns');
             $this->steps[] = "push $storeId " . implode(',', $ids);
             if ($this->read) {
-                $this->gate->noteRead($storeId, $ids, time());
+                foreach ($this->readers ?? [1, 2, 3] as $reader) {
+                    $this->gate->noteRead($reader, $ids, time());
+                }
             }
             return ($this->answer)($storeId);
         });
@@ -130,7 +138,7 @@ class SendCheckedProductsTest extends TestCase
 
     public function testNothingIsSentWhileBradSearchReadsTheLastBatch(): void
     {
-        $this->gate->close([1], time());
+        $this->gate->close([1], [], [3], time());
         $this->queued = [3 => [10 => $this->mark('t')]];
 
         $this->send();
@@ -239,6 +247,77 @@ class SendCheckedProductsTest extends TestCase
         $this->assertSame([], $this->steps);
     }
 
+    /**
+     * Its push was accepted, so the hashes were stored: without this nothing would ever send the products again.
+     */
+    public function testWhatWasNotReadInTimeIsForgottenAndSentAgainAfterARest(): void
+    {
+        $this->everythingIsChanged();
+        $this->filter->method('forget')->willReturnCallback(function (array $ids, int $storeId): void {
+            $this->steps[] = "forget $storeId " . implode(',', $ids);
+        });
+        $this->gate->close([10, 11, 12], [12], [3], time() - 1800);
+        $this->gate->noteRead(3, [10], time() - 1700);
+
+        $this->send(5);
+
+        $this->assertSame(['queue 3 11 forced', 'queue 3 12 deleted', 'forget 3 11,12'], $this->steps);
+        $this->assertTrue($this->order->isResting('3', time()));
+        $this->assertFalse($this->order->isResting('3', time() + 600));
+
+        // Once its turn comes and BradSearch reads it, it counts as working again.
+        $this->steps = [];
+        $this->flags['bradsearch_catalog_check_order']['failed']['3']['until'] = time();
+        $this->send(5);
+        $this->assertSame(['claim 3 11,12', 'push 3 11,12', 'store 3 11,12'], $this->steps);
+        $this->send(5);
+        $this->assertArrayNotHasKey('3', $this->flags['bradsearch_catalog_check_order']['failed']);
+    }
+
+    /**
+     * Each of its batches took the whole half hour before, for every store view.
+     */
+    public function testAStoreViewBradSearchNeverReadsIsNotWaitedForWhileItRests(): void
+    {
+        $this->everythingIsChanged();
+        $this->gate->close([7], [], [1, 2], time() - 1800);
+        $this->gate->noteRead(1, [7], time() - 1700);
+        $this->readers = [1];
+        $this->queued = [1 => [10 => $this->mark('t')], 2 => [10 => $this->mark('t')]];
+
+        $this->send(5);
+
+        $this->assertSame(['queue 2 7 forced', 'claim 1 10', 'push 1 10', 'store 1 10'], $this->steps);
+        $this->assertTrue($this->gate->isOpen(time()), 'Store view 1 has read it, and no one waits for 2');
+        $this->assertSame([2 => [7, 10]], array_map(static function (array $marks): array {
+            ksort($marks);
+            return array_keys($marks);
+        }, $this->queued));
+    }
+
+    public function testEveryStoreViewOfTheDestinationIsWaitedForAlsoOneWithNothingToSend(): void
+    {
+        $this->everythingIsChanged();
+        $this->readers = [1];
+        $this->queued = [1 => [10 => $this->mark('t')]];
+
+        $this->send();
+
+        $this->assertSame([1 => [], 2 => [10]], $this->gate->unread());
+        $this->assertFalse($this->gate->isOpen(time() + 1799));
+    }
+
+    public function testDeletionsAreRememberedAsSuch(): void
+    {
+        $this->everythingIsChanged();
+        $this->read = false;
+        $this->queued = [3 => [10 => $this->mark('t'), 11 => $this->mark('t', false, true)]];
+
+        $this->send();
+
+        $this->assertSame([11], $this->gate->deleted());
+    }
+
     private function everythingIsChanged(): void
     {
         $this->filter->method('filter')->willReturnCallback(function (array $ids): array {
@@ -269,11 +348,11 @@ class SendCheckedProductsTest extends TestCase
     }
 
     /**
-     * @return array{forced: bool, token: string}
+     * @return array{forced: bool, deleted: bool, token: string}
      */
-    private function mark(string $token, bool $forced = false): array
+    private function mark(string $token, bool $forced = false, bool $deleted = false): array
     {
-        return ['forced' => $forced, 'token' => $token];
+        return ['forced' => $forced, 'deleted' => $deleted, 'token' => $token];
     }
 
     private function queue(): CatalogCheckQueue
@@ -292,6 +371,12 @@ class SendCheckedProductsTest extends TestCase
             foreach ($ids as $id) {
                 $this->steps[] = "queue $storeId $id" . ($forced ? ' forced' : '');
                 $this->queued[$storeId][$id] = $this->mark('new', $forced);
+            }
+        });
+        $queue->method('addDeleted')->willReturnCallback(function (int $storeId, array $ids): void {
+            foreach ($ids as $id) {
+                $this->steps[] = "queue $storeId $id deleted";
+                $this->queued[$storeId][$id] = $this->mark('new', false, true);
             }
         });
         $queue->method('remove')->willReturnCallback(function (array $storeIds, array $ids, array $tokens): void {
@@ -325,7 +410,7 @@ class SendCheckedProductsTest extends TestCase
             $relations,
             $this->notifier,
             $this->gate,
-            new SendOrder($this->flagManager()),
+            $this->order,
             $this->lock,
             new NullLogger(),
             $runSeconds

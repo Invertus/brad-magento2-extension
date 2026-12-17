@@ -11,7 +11,8 @@ use Magento\Framework\FlagManager;
 /**
  * Whose products the catalog check sends next. Store views take turns batch by batch, and each goes on after
  * the last product it sent, so neither a store view nor a product waits forever behind a queue that fills up
- * again every night. A BradSearch store whose push failed is left alone for a while, longer each time.
+ * again every night. A BradSearch store whose push failed, or a store view BradSearch did not read a batch for, rests
+ * for a while, longer each time.
  */
 class SendOrder
 {
@@ -36,14 +37,14 @@ class SendOrder
     /**
      * @param array<int, string> $waiting store id => destination, for store views with products to send
      * @param int $now
-     * @return int|null Null when every one of them waits for its retry
+     * @return int|null Null when every one of them rests
      */
     public function next(array $waiting, int $now): ?int
     {
         $order = $this->order();
-        $ready = array_keys(array_filter($waiting, static function (string $destination) use ($order, $now): bool {
-            return $now >= ($order['failed'][$destination]['until'] ?? 0);
-        }));
+        $ready = array_keys(array_filter($waiting, function (string $destination, int $storeId) use ($now): bool {
+            return !$this->isResting($destination, $now) && !$this->isResting((string)$storeId, $now);
+        }, ARRAY_FILTER_USE_BOTH));
         sort($ready);
         foreach ($ready as $storeId) {
             if ($storeId > $order['last']) {
@@ -79,34 +80,44 @@ class SendOrder
     }
 
     /**
-     * @param string $destination
+     * @param string $of A destination or a store id
+     * @param int $now
+     * @return bool
+     */
+    public function isResting(string $of, int $now): bool
+    {
+        return $now < ($this->order()['failed'][$of]['until'] ?? 0);
+    }
+
+    /**
+     * @param string $of A destination that did not take a push, or the id of a store view that did not read one
      * @param int $now
      * @return void
      */
-    public function failed(string $destination, int $now): void
+    public function failed(string $of, int $now): void
     {
         $order = $this->order();
-        $times = ($order['failed'][$destination]['times'] ?? 0) + 1;
+        $times = ($order['failed'][$of]['times'] ?? 0) + 1;
         $wait = min(self::MAX_RETRY_SECONDS, self::RETRY_SECONDS * 2 ** min($times - 1, 10));
-        $order['failed'][$destination] = ['times' => $times, 'until' => $now + $wait];
+        $order['failed'][$of] = ['times' => $times, 'until' => $now + $wait];
         $this->flagManager->saveFlag(self::FLAG, $order);
     }
 
     /**
-     * @param string $destination
+     * @param string $of A destination or a store id
      * @return void
      */
-    public function succeeded(string $destination): void
+    public function succeeded(string $of): void
     {
         $order = $this->order();
-        if (isset($order['failed'][$destination])) {
-            unset($order['failed'][$destination]);
+        if (isset($order['failed'][$of])) {
+            unset($order['failed'][$of]);
             $this->flagManager->saveFlag(self::FLAG, $order);
         }
     }
 
     /**
-     * @return array{last: int, after: array<int, int>, failed: array<string, array{times: int, until: int}>}
+     * @return array{last: int, after: array<int, int>, failed: array<int|string, array{times: int, until: int}>}
      */
     private function order(): array
     {

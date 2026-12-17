@@ -133,23 +133,54 @@ class SendCheckedProducts
                 $destinations[$storeId] = $this->webhookNotifier->destination($storeId);
             }
             $end = time() + $this->runSeconds;
-            while (($storeId = $this->nextStore($destinations)) !== null) {
+            do {
+                $storeId = $this->nextStore($destinations);
                 while (!$this->gate->isOpen(time())) {
-                    if (time() >= $end) {
+                    if ($storeId === null || time() >= $end) {
                         return;
                     }
                     sleep(1);
                 }
-                $this->sendNext($storeId, $destinations);
-                if (time() >= $end) {
+                $this->settle();
+                $storeId = $this->nextStore($destinations);
+                if ($storeId === null) {
                     return;
                 }
-            }
+                $this->sendNext($storeId, $destinations);
+            } while (time() < $end);
         } catch (\Throwable $e) {
             $this->logger->error('BradSearch Catalog check: Sending failed, will retry', ['error' => $e->getMessage()]);
         } finally {
             $this->lockManager->unlock(self::LOCK);
         }
+    }
+
+    /**
+     * What came of the last batch. BradSearch took it, so its hashes are stored; where it did not read it after all,
+     * the products are queued again and their hashes forgotten. Such a store view rests before its next batch, and the
+     * others do not wait for it until then.
+     *
+     * @return void
+     */
+    private function settle(): void
+    {
+        $deletedIds = $this->gate->deleted();
+        foreach ($this->gate->unread() as $storeId => $productIds) {
+            if (empty($productIds)) {
+                $this->order->succeeded((string)$storeId);
+                continue;
+            }
+            $this->logger->warning(
+                'BradSearch Catalog check: BradSearch did not read the last batch for this store view, sending it '
+                . 'again later. Does the BradSearch application have this store view?',
+                ['store_id' => $storeId, 'product_count' => count($productIds)]
+            );
+            $this->queue->add($storeId, array_values(array_diff($productIds, $deletedIds)), true);
+            $this->queue->addDeleted($storeId, array_values(array_intersect($productIds, $deletedIds)));
+            $this->changeFilter->forget($productIds, $storeId);
+            $this->order->failed((string)$storeId, time());
+        }
+        $this->gate->reopen();
     }
 
     /**
@@ -175,14 +206,19 @@ class SendCheckedProducts
         // Store views with one webhook and token are one store in BradSearch: a push from any of them makes
         // it read every language, so the batch goes once for all of them.
         $destination = $destinations[$storeId];
-        $storeIds = array_keys($destinations, $destination, true);
+        $storeIds = array_values(array_filter(
+            array_keys($destinations, $destination, true),
+            function (int $storeId): bool {
+                return !$this->order->isResting((string)$storeId, time());
+            }
+        ));
         try {
             $next = $this->queue->next($storeId, $this->order->after($storeId), $storeIds, self::BATCH_SIZE);
             if (empty($next[$storeId])) {
                 return;
             }
             $this->order->taken($storeId, max(array_keys($next[$storeId])));
-            $sent = $this->send($storeId, $next);
+            $sent = $this->send($storeId, $next, $storeIds);
         } catch (\Throwable $e) {
             $this->logger->error('BradSearch Catalog check: A batch could not be sent, will retry', [
                 'store_id' => $storeId,
@@ -200,10 +236,11 @@ class SendCheckedProducts
 
     /**
      * @param int $storeId
-     * @param array<int, array<int, array{forced: bool, token: string}>> $next From the queue
+     * @param array<int, array<int, array{forced: bool, deleted: bool, token: string}>> $next From the queue
+     * @param int[] $storeIds Store views BradSearch reads the push for
      * @return bool False when the push failed
      */
-    private function send(int $storeId, array $next): bool
+    private function send(int $storeId, array $next, array $storeIds): bool
     {
         // Hashed again: real-time sync may have sent some of them since the check.
         $filtered = $this->changeFilter->filter(
@@ -223,7 +260,7 @@ class SendCheckedProducts
                 $this->queueParents($id, $result['moved_for_parents'], $productIds);
                 $claims[$id] = $this->changeFilter->claim($result['stored'], $result['hashes'], $id);
             }
-            $this->gate->close($productIds, time());
+            $this->gate->close($productIds, $this->deletedAmong($next, $productIds), $storeIds, time());
             if (!$this->webhookNotifier->notify($productIds, $storeId, 0, true)) {
                 // After a timeout BradSearch may be reading the batch all the same, so the gate stays closed then.
                 if ($this->webhookNotifier->wasRefused()) {
@@ -244,6 +281,22 @@ class SendCheckedProducts
         );
 
         return true;
+    }
+
+    /**
+     * @param array<int, array<int, array{forced: bool, deleted: bool, token: string}>> $next
+     * @param int[] $productIds
+     * @return int[]
+     */
+    private function deletedAmong(array $next, array $productIds): array
+    {
+        $deleted = array_map(static function (array $marks): array {
+            return array_keys(array_filter($marks, static function (array $mark): bool {
+                return $mark['deleted'];
+            }));
+        }, array_values($next));
+
+        return array_values(array_intersect($productIds, array_merge([], ...$deleted)));
     }
 
     /**

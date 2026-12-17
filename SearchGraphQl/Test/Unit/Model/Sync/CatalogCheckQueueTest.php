@@ -137,11 +137,14 @@ class CatalogCheckQueueTest extends TestCase
             function () use (&$wheres): array {
                 $this->assertSame([1, 2], $wheres['store_id IN (?)']);
                 $this->assertSame([0, 2], $wheres['deletion IN (?)'], 'not the held ones');
-                return [['store_id' => '1', 'product_id' => '10', 'forced' => '0', 'token' => 't']];
+                return [['store_id' => '1', 'product_id' => '10', 'forced' => '0', 'deletion' => '2', 'token' => 't']];
             }
         );
 
-        $this->assertSame([1 => [10 => ['forced' => false, 'token' => 't']]], $this->queue()->next(1, 0, [1, 2], 100));
+        $this->assertSame(
+            [1 => [10 => ['forced' => false, 'deleted' => true, 'token' => 't']]],
+            $this->queue()->next(1, 0, [1, 2], 100)
+        );
     }
 
     /**

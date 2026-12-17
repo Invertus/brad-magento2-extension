@@ -13,22 +13,24 @@ use Magento\Framework\FlagManager;
  * it reads the whole catalog. Without it BradSearch would read several batches at once, or a batch next to a
  * full sync's pages, and the shop would serve more requests side by side than before the check.
  *
- * BradSearch reads a batch once per language, one after the other, and does not say which read is the last. So
- * the gate stays closed after a read for as long as the batch has taken so far: every read of it is followed
- * by at least as much time for the next.
+ * BradSearch reads a batch once per language, one after the other. So the gate opens once every store view the batch
+ * is for has read it, and then stays closed for as long as the batch has taken: it may read a language whose store
+ * view the check does not send for too.
  */
 class FetchGate
 {
     private const FLAG_BATCH = 'bradsearch_catalog_check_batch';
 
     /**
-     * A flag of its own: a late read of an earlier batch then cannot overwrite the batch being sent.
+     * A flag per store view: a late read of an earlier batch then cannot overwrite the batch being sent, and two
+     * languages read at once cannot overwrite each other's.
      */
-    private const FLAG_READ = 'bradsearch_catalog_check_read';
+    private const FLAG_READ_PREFIX = 'bradsearch_catalog_check_read_';
     private const FLAG_FULL_SYNC = 'bradsearch_catalog_check_full_sync';
 
     /**
-     * A batch BradSearch never reads (a failed push or job, a product limit) must not stop the check for good.
+     * A batch BradSearch never reads (a failed job, a store view it does not know) must not stop the check for good.
+     * What was not read is sent again, see unread().
      */
     private const GIVE_UP_SECONDS = 1800;
 
@@ -66,12 +68,16 @@ class FetchGate
         }
 
         $batch = $this->flag(self::FLAG_BATCH);
-        if ($batch === null) {
+        if ($batch === null || $now - $batch['sent_at'] >= self::GIVE_UP_SECONDS) {
             return true;
         }
-        $readAt = $this->read($batch)['read_at'];
-        if ($readAt === null) {
-            return $now - $batch['sent_at'] >= self::GIVE_UP_SECONDS;
+        $readAt = $batch['sent_at'];
+        foreach ($batch['store_ids'] as $storeId) {
+            $read = $this->read($batch, $storeId);
+            if ($read['read_at'] === null) {
+                return false;
+            }
+            $readAt = max($readAt, $read['read_at']);
         }
 
         return $now - $readAt >= $readAt - $batch['sent_at'];
@@ -81,20 +87,47 @@ class FetchGate
      * Close before the push: BradSearch can start reading before the push has returned
      *
      * @param int[] $productIds
+     * @param int[] $deletedIds Of them, the ones sent because they are gone from the catalog
+     * @param int[] $storeIds Store views BradSearch is to read them for
      * @param int $now
      * @return void
      */
-    public function close(array $productIds, int $now): void
+    public function close(array $productIds, array $deletedIds, array $storeIds, int $now): void
     {
         $this->flagManager->saveFlag(self::FLAG_BATCH, [
             'id' => bin2hex(random_bytes(8)),
             'product_ids' => array_values(array_unique(array_map('intval', $productIds))),
+            'deleted_ids' => $deletedIds,
+            'store_ids' => $storeIds,
             'sent_at' => $now,
         ]);
     }
 
     /**
-     * BradSearch did not take the last batch, so it will not read it
+     * @return array<int, int[]> For each store view of the last batch, the products BradSearch has not read; empty
+     *         when there is no batch to look at any more
+     */
+    public function unread(): array
+    {
+        $batch = $this->flag(self::FLAG_BATCH);
+        $unread = [];
+        foreach ($batch['store_ids'] ?? [] as $storeId) {
+            $unread[$storeId] = $this->read($batch, $storeId)['left'];
+        }
+
+        return $unread;
+    }
+
+    /**
+     * @return int[] Of the last batch, the products that were sent as deleted
+     */
+    public function deleted(): array
+    {
+        return $this->flag(self::FLAG_BATCH)['deleted_ids'] ?? [];
+    }
+
+    /**
+     * There is nothing more to wait for: BradSearch did not take the last batch, or what came of it is handled
      *
      * @return void
      */
@@ -115,17 +148,19 @@ class FetchGate
     public function noteRead(int $storeId, array $productIds, int $now): void
     {
         $batch = $this->flag(self::FLAG_BATCH);
-        if ($batch === null || array_intersect($batch['product_ids'], $productIds) === []) {
+        if ($batch === null || !in_array($storeId, $batch['store_ids'], true)
+            || array_intersect($batch['product_ids'], $productIds) === []
+        ) {
             return;
         }
 
-        $read = $this->read($batch);
-        $left = array_values(array_diff($read['left'][$storeId] ?? $batch['product_ids'], $productIds));
-        $read['left'][$storeId] = $left;
-        if ($left === []) {
-            $read['read_at'] = $now;
+        $read = $this->read($batch, $storeId);
+        if ($read['read_at'] !== null) {
+            return;
         }
-        $this->flagManager->saveFlag(self::FLAG_READ, $read);
+        $read['left'] = array_values(array_diff($read['left'], $productIds));
+        $read['read_at'] = $read['left'] === [] ? $now : null;
+        $this->flagManager->saveFlag(self::FLAG_READ_PREFIX . $storeId, $read);
     }
 
     /**
@@ -142,16 +177,17 @@ class FetchGate
     }
 
     /**
-     * @param array{id: string, product_ids: int[], sent_at: int} $batch
-     * @return array{id: string, left: array<int, int[]>, read_at: int|null} What was read of this batch
+     * @param array<string, mixed> $batch
+     * @param int $storeId
+     * @return array{id: string, left: int[], read_at: int|null} What this store view has read of the batch
      */
-    private function read(array $batch): array
+    private function read(array $batch, int $storeId): array
     {
-        $read = $this->flag(self::FLAG_READ);
+        $read = $this->flag(self::FLAG_READ_PREFIX . $storeId);
 
         return $read !== null && $read['id'] === $batch['id']
             ? $read
-            : ['id' => $batch['id'], 'left' => [], 'read_at' => null];
+            : ['id' => $batch['id'], 'left' => $batch['product_ids'], 'read_at' => null];
     }
 
     /**
