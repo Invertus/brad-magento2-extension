@@ -325,6 +325,45 @@ class CatalogCheckTest extends TestCase
         $this->assertSame(['queue 1 7 forced'], $this->writes);
     }
 
+    public function testAStoreViewIsNotSeenBeforeEveryGroupWasChecked(): void
+    {
+        $this->seen = false;
+        $check = $this->check([10], [1 => [10]]);
+        $this->filter->method('filter')->willReturnOnConsecutiveCalls(
+            $this->throwException(new \RuntimeException('deadlock')),
+            [1 => $this->filtered([])]
+        );
+
+        $check->check([1], [], []);
+        $this->assertNotContains('seen 1', $this->writes);
+
+        $check->check([1], [], []);
+        $this->assertContains('seen 1', $this->writes);
+    }
+
+    /**
+     * The full sync after it reads those products too.
+     */
+    public function testABaselineForgetsWhatAnEarlierCheckCouldNotLookAt(): void
+    {
+        $this->flags['bradsearch_catalog_check_failed_1'] = [['from' => 10, 'to' => 20, 'names' => [], 'forced' => true]];
+        $check = $this->check([10, 20], [1 => [10, 20]]);
+        $this->changed([]);
+
+        $check->baseline([1]);
+        $this->writes = [];
+        $check->check([1], [1], []);
+
+        $this->assertSame([], $this->writes);
+    }
+
+    public function testThePauseIsHalfASecondUnlessConfigured(): void
+    {
+        $parameters = (new \ReflectionMethod(CatalogCheck::class, '__construct'))->getParameters();
+
+        $this->assertSame(500, end($parameters)->getDefaultValue());
+    }
+
     public function testTheDatabaseGetsAPauseAfterEveryGroup(): void
     {
         $check = $this->check(range(1, 1500), [1 => []], 50);
@@ -553,7 +592,10 @@ class CatalogCheckTest extends TestCase
                 }
             );
             $select->method('order')->willReturnSelf();
-            $select->method('limit')->willReturnSelf();
+            $select->method('limit')->willReturnCallback(function (int $limit) use ($select): Select {
+                $this->assertSame(1000, $limit, 'products read and hashed at once');
+                return $select;
+            });
             $select->method('__toString')->willReturnCallback(static function () use ($query): string {
                 return (string)json_encode($query->getArrayCopy());
             });

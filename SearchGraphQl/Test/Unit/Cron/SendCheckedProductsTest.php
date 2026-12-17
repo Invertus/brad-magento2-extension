@@ -220,6 +220,33 @@ class SendCheckedProductsTest extends TestCase
         $this->assertSame([1], array_keys($this->queued));
     }
 
+    public function testARunStopsWhenItsTimeIsUpThoughMoreIsWaiting(): void
+    {
+        $this->everythingIsChanged();
+        $this->queued = [1 => [10 => $this->mark('t')], 3 => [10 => $this->mark('t')]];
+
+        $this->send(0);
+
+        $this->assertSame(['claim 1 10', 'push 1 10', 'store 1 10'], $this->steps);
+    }
+
+    /**
+     * Without it the first store view and its first products would go again and again.
+     */
+    public function testATurnIsRecordedAlsoWhenThePushFails(): void
+    {
+        $this->everythingIsChanged();
+        $this->answer = static function (): bool {
+            return false;
+        };
+        $this->queued = [1 => [10 => $this->mark('t'), 25 => $this->mark('t')]];
+
+        $this->send();
+
+        $this->assertSame(25, $this->order->after(1));
+        $this->assertSame(2, $this->order->next([1 => 'c', 2 => 'd'], time()));
+    }
+
     /**
      * The next minute's run takes over; one that went on for long would hide a killed process for as long.
      */

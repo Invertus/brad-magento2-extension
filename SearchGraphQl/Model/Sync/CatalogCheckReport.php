@@ -13,13 +13,12 @@ use Psr\Log\LoggerInterface;
 
 /**
  * Every product the last catalog check found, in var/log/bradsearch_catalog_check.csv, to compare with what a
- * full sync finds. Written anew by each check, with the one before kept beside it: in report mode the same
- * products are found every night, and in the log they would add up.
+ * full sync finds. Written anew by each check: in report mode the same products are found every night, and in the
+ * log they would add up.
  */
 class CatalogCheckReport
 {
     public const FILE = 'bradsearch_catalog_check.csv';
-    public const PREVIOUS_FILE = 'bradsearch_catalog_check.previous.csv';
 
     /**
      * @var Filesystem
@@ -54,9 +53,6 @@ class CatalogCheckReport
         $this->file = null;
         try {
             $directory = $this->filesystem->getDirectoryWrite(DirectoryList::LOG);
-            if ($directory->isExist(self::FILE)) {
-                $directory->renameFile(self::FILE, self::PREVIOUS_FILE);
-            }
             $this->file = $directory->openFile(self::FILE, 'w');
             $this->file->write("store_id,reason,product_id\n");
         } catch (\Throwable $e) {

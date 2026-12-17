@@ -21,6 +21,9 @@ class RelatedDataReaderTest extends TestCase
     /** @var array<string, array<int, array<string, string>>> table => rows */
     private array $tables = [];
 
+    /** @var array<string, array<string, mixed>> table => condition => value */
+    private array $wheres = [];
+
     public function testAStoreViewWithoutACategoryIndexTableShowsNoCategories(): void
     {
         $connection = $this->createMock(AdapterInterface::class);
@@ -42,6 +45,7 @@ class RelatedDataReaderTest extends TestCase
         $this->tables = ['url_rewrite' => [['owner' => '10', 'request_path' => 'a']]];
         $before = $this->rows();
         $this->assertSame(32, strlen($before));
+        $this->assertSame(0, $this->wheres['url_rewrite']['redirect_type = ?'], 'a redirect is not the URL');
         $this->assertFalse(RelatedDataReader::movedForParents($before, $this->rows()));
 
         $this->tables['url_rewrite'] = [['owner' => '10', 'request_path' => 'b']];
@@ -64,7 +68,12 @@ class RelatedDataReaderTest extends TestCase
                 $table = $name;
                 return $select;
             });
-            $select->method('where')->willReturnSelf();
+            $select->method('where')->willReturnCallback(
+                function (string $condition, $value) use (&$table, $select): Select {
+                    $this->wheres[$table][$condition] = $value;
+                    return $select;
+                }
+            );
             $select->method('__toString')->willReturnCallback(static function () use (&$table): string {
                 return $table;
             });

@@ -25,9 +25,6 @@ class CatalogCheckReportTest extends TestCase
             return strlen($data);
         });
         $directory = $this->createMock(WriteInterface::class);
-        $directory->method('isExist')->willReturn(true);
-        $directory->expects($this->once())->method('renameFile')
-            ->with('bradsearch_catalog_check.csv', 'bradsearch_catalog_check.previous.csv');
         $directory->method('openFile')->with('bradsearch_catalog_check.csv', 'w')->willReturn($file);
 
         $report = $this->report($directory, new NullLogger());
