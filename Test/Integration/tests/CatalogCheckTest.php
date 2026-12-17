@@ -100,6 +100,45 @@ class CatalogCheckTest extends IntegrationTestCase
         $this->assertNotNull(json_decode((string)$this->flag('bradsearch_catalog_check_read_1'), true)['read_at']);
     }
 
+    /**
+     * BradSearch accepted the push and then did not read it: without this its products would never be sent again.
+     */
+    public function testABatchThatIsNeverReadIsSentAgainAfterARest(): void
+    {
+        $id = $this->productId('BRAD-IT-BETA');
+        $send = function (): void {
+            $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
+        };
+        $this->changeNameWithoutTriggers('BRAD-IT-BETA');
+        $this->checkAndSend();
+        $this->assertSame([[$id]], $this->pushedIds());
+        $this->assertSame([], $this->queuedIds());
+
+        $this->changeFlag('bradsearch_catalog_check_batch', static function (array $batch): array {
+            return ['sent_at' => $batch['sent_at'] - 1800] + $batch;
+        });
+        $send();
+        $this->assertSame([[$id]], $this->pushedIds(), 'It rests first');
+        $this->assertSame([(string)$id], $this->queuedIds());
+
+        $this->changeFlag('bradsearch_catalog_check_order', static function (array $order): array {
+            $order['failed'][1]['until'] = 0;
+            return $order;
+        });
+        $send();
+        $this->assertSame([[$id], [$id]], $this->pushedIds());
+
+        $this->readAsBradSearch($id);
+        sleep(2);
+        $send();
+        $this->assertSame([[$id], [$id]], $this->pushedIds());
+        $this->assertSame([], $this->queuedIds());
+        $this->assertArrayNotHasKey(
+            1,
+            json_decode((string)$this->flag('bradsearch_catalog_check_order'), true)['failed']
+        );
+    }
+
     public function testADeletedProductIsSentOnce(): void
     {
         $this->db()->exec("INSERT INTO catalog_product_entity (attribute_set_id, type_id, sku) VALUES (4, 'simple', 'CHECK-GONE')");
@@ -896,6 +935,12 @@ class CatalogCheckTest extends IntegrationTestCase
     private function flag(string $code)
     {
         return $this->db()->query("SELECT flag_data FROM flag WHERE flag_code = '$code'")->fetchColumn();
+    }
+
+    private function changeFlag(string $code, callable $change): void
+    {
+        $data = json_encode($change(json_decode((string)$this->flag($code), true)), JSON_THROW_ON_ERROR);
+        $this->db()->prepare('UPDATE flag SET flag_data = ? WHERE flag_code = ?')->execute([$data, $code]);
     }
 
     /**
