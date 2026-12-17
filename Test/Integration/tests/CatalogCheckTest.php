@@ -56,6 +56,7 @@ class CatalogCheckTest extends IntegrationTestCase
         $this->db()->exec("DELETE FROM url_rewrite WHERE request_path IN ('check-old', 'check-other')");
         $this->db()->exec("UPDATE eav_attribute SET frontend_input = 'text' WHERE attribute_code = 'meta_title'");
         $this->db()->exec("DELETE FROM catalog_category_entity_varchar WHERE value LIKE 'check-category%'");
+        $this->db()->exec("DELETE FROM core_config_data WHERE path = 'catalog/seo/product_url_suffix' AND value IN ('.a', '.b')");
         $this->db()->exec("DELETE FROM eav_attribute_option WHERE option_id IN
             (SELECT option_id FROM eav_attribute_option_value WHERE value LIKE 'check-%')");
     }
@@ -87,7 +88,7 @@ class CatalogCheckTest extends IntegrationTestCase
         $id = $this->productId('BRAD-IT-BETA');
         $this->changeNameWithoutTriggers('BRAD-IT-BETA');
         $this->checkAndSend();
-        $this->assertFalse($this->flag('bradsearch_catalog_check_read'));
+        $this->assertFalse($this->flag('bradsearch_catalog_check_read_1'));
 
         $response = $this->graphQl(
             "{ bradProducts(filter: {entity_id: {in: [\"$id\"]}}, pageSize: 300) { items { id } } }",
@@ -96,7 +97,7 @@ class CatalogCheckTest extends IntegrationTestCase
         );
         $this->assertNoGraphQlErrors($response);
 
-        $this->assertNotNull(json_decode((string)$this->flag('bradsearch_catalog_check_read'), true)['read_at']);
+        $this->assertNotNull(json_decode((string)$this->flag('bradsearch_catalog_check_read_1'), true)['read_at']);
     }
 
     public function testADeletedProductIsSentOnce(): void
@@ -486,13 +487,25 @@ class CatalogCheckTest extends IntegrationTestCase
         $child = $this->productId('BRAD-IT-BETA');
         $parent = $this->productId('BRAD-IT-ALPHA');
         $this->db()->exec("INSERT INTO catalog_product_relation VALUES ($parent, $child)");
+        // A name does not reach the parent.
         $this->queue($child);
         $this->rename($child, 201);
-
         $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
-        $this->runCronJob('default', 'bradsearch_sync_changed_products');
         $this->openGate();
         $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
+        $this->assertSame([[$child]], $this->pushedIds());
+
+        $this->clearBradSearchJournal();
+        $this->queue($child);
+        $this->setStatusWithoutTriggers($child, 2);
+        try {
+            $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
+            $this->runCronJob('default', 'bradsearch_sync_changed_products');
+            $this->openGate();
+            $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
+        } finally {
+            $this->setStatusWithoutTriggers($child, 1);
+        }
 
         $this->assertSame([[$child], [$parent]], $this->pushedIds());
     }
@@ -532,6 +545,68 @@ class CatalogCheckTest extends IntegrationTestCase
 
         $this->checkAndSend();
 
+        $this->assertSame([[$id]], $this->pushedIds());
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: string, 2: string}> setup, change and undo SQL; {id} is BRAD-IT-BETA
+     */
+    public static function undoneChanges(): array
+    {
+        [$category, $rename] = self::relatedChanges()['category renamed in the store view'];
+        [$option, $renameOption] = self::relatedChanges()['option renamed'];
+        [$noTierPrice, $tierPrice] = self::relatedChanges()['tier price added'];
+
+        return [
+            'category' => [
+                $category,
+                $rename,
+                "UPDATE catalog_category_entity_varchar SET value = 'check-category' WHERE value = 'check-category renamed'",
+            ],
+            'option' => [
+                $option,
+                $renameOption,
+                "UPDATE eav_attribute_option_value SET value = 'check-brand' WHERE value = 'check-brand renamed'",
+            ],
+            'tier price' => [$noTierPrice, $tierPrice, $noTierPrice],
+            'setting' => [
+                "REPLACE INTO core_config_data (scope, scope_id, path, value) VALUES ('default', 0, 'catalog/seo/product_url_suffix', '.a')",
+                "UPDATE core_config_data SET value = '.b' WHERE path = 'catalog/seo/product_url_suffix'",
+                "UPDATE core_config_data SET value = '.a' WHERE path = 'catalog/seo/product_url_suffix'",
+            ],
+        ];
+    }
+
+    /**
+     * Undone before the next check, the change itself leaves nothing to find.
+     *
+     * @dataProvider undoneChanges
+     */
+    public function testANameARowOrASettingReadByBradSearchAndThenUndoneIsSent(
+        string $setup,
+        string $change,
+        string $undo
+    ): void {
+        $id = $this->productId('BRAD-IT-BETA');
+        $run = function (string $sql) use ($id): void {
+            $this->execAll(str_replace('{id}', (string)$id, $sql));
+            $this->runCli('cache:clean config');
+        };
+        $run($setup);
+        $this->runCli('bradsearch:catalog-check:baseline');
+        $this->readAsBradSearch($id);
+        $this->checkAndSend();
+        $this->assertSame([], $this->pushedIds(), 'A normal read marks nothing');
+
+        $run($change);
+        $this->readAsBradSearch($id);
+        $run($undo);
+        $this->checkAndSend();
+        $this->assertSame([[$id]], $this->pushedIds());
+
+        $this->readAsBradSearch($id);
+        $this->openGate();
+        $this->checkAndSend();
         $this->assertSame([[$id]], $this->pushedIds());
     }
 
