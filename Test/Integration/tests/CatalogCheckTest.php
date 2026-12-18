@@ -56,6 +56,8 @@ class CatalogCheckTest extends IntegrationTestCase
         $this->db()->exec("DELETE FROM url_rewrite WHERE request_path IN ('check-old', 'check-other')");
         $this->db()->exec("UPDATE eav_attribute SET frontend_input = 'text' WHERE attribute_code = 'meta_title'");
         $this->db()->exec("DELETE FROM catalog_category_entity_varchar WHERE value LIKE 'check-category%'");
+        $this->db()->exec("UPDATE catalog_category_entity_varchar SET value = REPLACE(value, ' check-new', '')
+            WHERE value LIKE '% check-new'");
         $this->db()->exec("DELETE FROM core_config_data WHERE path = 'catalog/seo/product_url_suffix' AND value IN ('.a', '.b')");
         $this->db()->exec("DELETE FROM eav_attribute_option WHERE option_id IN
             (SELECT option_id FROM eav_attribute_option_value WHERE value LIKE 'check-%')");
@@ -274,19 +276,25 @@ class CatalogCheckTest extends IntegrationTestCase
             return "(SELECT attribute_id FROM eav_attribute WHERE attribute_code = '$code' AND entity_type_id = 4)";
         };
         $categoryName = "(SELECT attribute_id FROM eav_attribute WHERE attribute_code = 'name' AND entity_type_id = 3)";
+        // Not the root category: bradProducts does not show it, see testRenamingTheRootCategorySendsNothing
+        $category = "SET @category = (SELECT entity_id FROM catalog_category_entity_varchar
+            WHERE value = 'Contract Category' AND store_id = 0 LIMIT 1)";
 
         return [
             'category renamed' => [
-                'INSERT INTO catalog_category_product_index_store1 (category_id, product_id, position, is_parent, store_id,
-                    visibility) VALUES (2, {id}, 0, 1, 1, 4) ON DUPLICATE KEY UPDATE position = 0',
-                "UPDATE catalog_category_entity_varchar SET value = CONCAT(value, ' new')
-                    WHERE entity_id = 2 AND attribute_id = $categoryName",
+                "$category;
+                INSERT INTO catalog_category_product_index_store1 (category_id, product_id, position, is_parent, store_id,
+                    visibility) VALUES (@category, {id}, 0, 1, 1, 4) ON DUPLICATE KEY UPDATE position = 0",
+                "$category;
+                UPDATE catalog_category_entity_varchar SET value = CONCAT(value, ' check-new')
+                    WHERE entity_id = @category AND attribute_id = $categoryName",
             ],
             'category renamed in the store view' => [
-                "INSERT INTO catalog_category_product_index_store1 (category_id, product_id, position, is_parent, store_id,
-                    visibility) VALUES (2, {id}, 0, 1, 1, 4) ON DUPLICATE KEY UPDATE position = 0;
+                "$category;
+                INSERT INTO catalog_category_product_index_store1 (category_id, product_id, position, is_parent, store_id,
+                    visibility) VALUES (@category, {id}, 0, 1, 1, 4) ON DUPLICATE KEY UPDATE position = 0;
                 REPLACE INTO catalog_category_entity_varchar (attribute_id, store_id, entity_id, value)
-                    VALUES ($categoryName, 1, 2, 'check-category')",
+                    VALUES ($categoryName, 1, @category, 'check-category')",
                 "UPDATE catalog_category_entity_varchar SET value = 'check-category renamed' WHERE value = 'check-category'",
             ],
             'option renamed' => [
@@ -361,6 +369,55 @@ class CatalogCheckTest extends IntegrationTestCase
         $this->openGate();
         $this->checkAndSend();
         $this->assertCount(1, $this->pushedIds());
+    }
+
+    /**
+     * Every product is in the root category's index rows, but bradProducts leaves the root out (CatalogGraphQl
+     * ProductCategories)
+     */
+    public function testRenamingTheRootCategorySendsNothing(): void
+    {
+        $root = (int)$this->db()->query('SELECT g.root_category_id FROM store s
+            JOIN store_group g ON g.group_id = s.group_id WHERE s.store_id = 1')->fetchColumn();
+        $this->assertGreaterThan(0, (int)$this->db()->query(
+            "SELECT COUNT(*) FROM catalog_category_product_index_store1 WHERE category_id = $root"
+        )->fetchColumn());
+        $this->runCli('bradsearch:catalog-check:baseline');
+        $this->checkAndSend();
+        $this->assertSame([], $this->pushedIds());
+
+        $this->execAll("UPDATE catalog_category_entity_varchar SET value = CONCAT(value, ' check-new') WHERE entity_id = $root
+            AND attribute_id = (SELECT attribute_id FROM eav_attribute WHERE attribute_code = 'name' AND entity_type_id = 3)");
+        $this->checkAndSend();
+
+        $this->assertSame([], $this->pushedIds());
+    }
+
+    /**
+     * Found end to end: visibility, status and the tax class are numbers that are often an option's id, too. A rename
+     * of one option used by 20 products sent 3,443 of 3,463 per store view.
+     */
+    public function testRenamingAnOptionSendsOnlyTheProductsThatShowIt(): void
+    {
+        $beta = $this->productId('BRAD-IT-BETA');
+        $visibility = (int)$this->db()->query(
+            "SELECT value FROM catalog_product_entity_int WHERE store_id = 0 AND entity_id = {$this->productId('BRAD-IT-ALPHA')}
+             AND attribute_id = (SELECT attribute_id FROM eav_attribute WHERE attribute_code = 'visibility' AND entity_type_id = 4)"
+        )->fetchColumn();
+        $manufacturer = "(SELECT attribute_id FROM eav_attribute WHERE attribute_code = 'manufacturer' AND entity_type_id = 4)";
+        $this->execAll("DELETE FROM eav_attribute_option WHERE option_id = $visibility;
+            INSERT INTO eav_attribute_option (option_id, attribute_id, sort_order) VALUES ($visibility, $manufacturer, 0);
+            INSERT INTO eav_attribute_option_value (option_id, store_id, value) VALUES ($visibility, 0, 'check-same-id');
+            REPLACE INTO catalog_product_entity_int (attribute_id, store_id, entity_id, value)
+                VALUES ($manufacturer, 0, $beta, $visibility)");
+        $this->runCli('bradsearch:catalog-check:baseline');
+        $this->checkAndSend();
+        $this->assertSame([], $this->pushedIds());
+
+        $this->execAll("UPDATE eav_attribute_option_value SET value = 'check-same-id renamed' WHERE value = 'check-same-id'");
+        $this->checkAndSend();
+
+        $this->assertSame([[$beta]], $this->pushedIds());
     }
 
     public function testARedirectOrAnotherStoreViewsUrlSendsNothing(): void

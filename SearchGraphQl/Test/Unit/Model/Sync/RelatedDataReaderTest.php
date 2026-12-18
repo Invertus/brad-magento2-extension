@@ -8,6 +8,7 @@ namespace BradSearch\SearchGraphQl\Test\Unit\Model\Sync;
 
 use BradSearch\SearchGraphQl\Model\Sync\RelatedDataReader;
 use Magento\Catalog\Model\Indexer\Category\Product\TableMaintainer;
+use Magento\Eav\Model\Entity\Attribute\Source\Table;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\DB\Adapter\AdapterInterface;
 use Magento\Framework\DB\Select;
@@ -26,6 +27,8 @@ class RelatedDataReaderTest extends TestCase
 
     /** @var string[] Conditions of the joins */
     private array $joins = [];
+
+    private string $rootCategory = '2';
 
     public function testAStoreViewWithoutACategoryIndexTableShowsNoCategories(): void
     {
@@ -59,6 +62,41 @@ class RelatedDataReaderTest extends TestCase
         $inputs = array_merge(...array_column($this->wheres, 'a.frontend_input IN (?)'));
         $this->assertContains('select', $inputs);
         $this->assertContains('multiselect', $inputs);
+    }
+
+    /**
+     * Visibility, status or a tax class are numbers that can equal an option's id; their labels come from their own
+     * source models, not from the options, so a renamed option is not what they show.
+     */
+    public function testOptionsAreReadOnlyFromAttributesWhoseLabelsAreOptions(): void
+    {
+        foreach ([[RelatedDataReader::OPTION, 'shownBy'], [RelatedDataReader::OPTION, 'productsUsing']] as [$type, $call]) {
+            $this->wheres = [];
+            $call === 'shownBy'
+                ? $this->reader()->shownBy($type, [10], 1)
+                : $this->reader()->productsUsing($type, [5], [10], 1);
+
+            $conditions = preg_grep('/source_model/', array_keys($this->wheres['eav_attribute']));
+            $this->assertCount(1, $conditions, $call);
+            $condition = (string)reset($conditions);
+            $this->assertStringContainsString('eav_attribute_option', $condition, 'or a custom source of options');
+            $this->assertSame(['', Table::class], $this->wheres['eav_attribute'][$condition]);
+        }
+    }
+
+    /**
+     * bradProducts shows the categories of the store view's category index but its root category
+     */
+    public function testTheRootCategoryOfTheStoreViewIsNotShown(): void
+    {
+        $this->rootCategory = '7';
+        $this->reader()->productsUsing(RelatedDataReader::CATEGORY, [7, 8], [10], 3);
+        $this->assertSame(7, $this->wheres['index_store3']['category_id != ?']);
+        $this->assertSame(3, $this->wheres['store']['s.store_id = ?']);
+
+        $this->wheres = [];
+        $this->reader()->shownBy(RelatedDataReader::CATEGORY, [10], 3);
+        $this->assertSame(7, $this->wheres['index_store3']['category_id != ?']);
     }
 
     public function testAProductsParentsUseItsTierPricesAndNotItsUrls(): void
@@ -118,10 +156,18 @@ class RelatedDataReaderTest extends TestCase
             return $this->tables[(string)$select] ?? [];
         });
         $connection->method('fetchPairs')->willReturn([]);
+        $connection->method('fetchCol')->willReturn([]);
+        $connection->method('fetchOne')->willReturnCallback(function (): string {
+            return $this->rootCategory;
+        });
         $resource = $this->createMock(ResourceConnection::class);
         $resource->method('getConnection')->willReturn($connection);
         $resource->method('getTableName')->willReturnArgument(0);
+        $tables = $this->createMock(TableMaintainer::class);
+        $tables->method('getMainTable')->willReturnCallback(static function (int $storeId): string {
+            return "index_store$storeId";
+        });
 
-        return new RelatedDataReader($resource, $this->createMock(TableMaintainer::class));
+        return new RelatedDataReader($resource, $tables);
     }
 }

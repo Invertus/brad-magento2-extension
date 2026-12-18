@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace BradSearch\SearchGraphQl\Model\Sync;
 
 use Magento\Catalog\Model\Indexer\Category\Product\TableMaintainer;
+use Magento\Eav\Model\Entity\Attribute\Source\Table;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\DB\Adapter\AdapterInterface;
 use Magento\Framework\DB\Select;
@@ -68,6 +69,11 @@ class RelatedDataReader
      * @var array<string, bool>
      */
     private array $tableExists = [];
+
+    /**
+     * @var array<int, int>
+     */
+    private array $rootCategories = [];
 
     /**
      * @param ResourceConnection $resource
@@ -132,6 +138,7 @@ class RelatedDataReader
                 ->distinct()
                 ->from($table, ['category_id'])
                 ->where('product_id IN (?)', $productIds)
+                ->where('category_id != ?', $this->rootCategory($storeId))
         ));
     }
 
@@ -162,6 +169,7 @@ class RelatedDataReader
                     ->from($table, ['product_id'])
                     ->where('product_id IN (?)', $productIds)
                     ->where('category_id IN (?)', $ids)
+                    ->where('category_id != ?', $this->rootCategory($storeId))
             ));
         }
 
@@ -358,8 +366,30 @@ class RelatedDataReader
     }
 
     /**
+     * bradProducts shows the categories of the store view's category index, all but this one (CatalogGraphQl
+     * ProductCategories)
+     *
+     * @param int $storeId
+     * @return int
+     */
+    private function rootCategory(int $storeId): int
+    {
+        if (!isset($this->rootCategories[$storeId])) {
+            $connection = $this->connection();
+            $this->rootCategories[$storeId] = (int)$connection->fetchOne(
+                $connection->select()
+                    ->from(['s' => $this->table('store')], [])
+                    ->joinInner(['g' => $this->table('store_group')], 'g.group_id = s.group_id', ['root_category_id'])
+                    ->where('s.store_id = ?', $storeId)
+            );
+        }
+
+        return $this->rootCategories[$storeId];
+    }
+
+    /**
      * Select values are one option id, multiselect values a comma-separated list. An option deleted from its
-     * attribute leaves its id in the product's value, so every select attribute is read.
+     * attribute leaves its id in the product's value, so every attribute with options is read.
      *
      * @param int[] $optionIds
      * @param int[] $productIds
@@ -385,7 +415,7 @@ class RelatedDataReader
     {
         $connection = $this->connection();
         $found = [];
-        foreach ($this->attributesByType(['select', 'multiselect']) as $type => $attributeIds) {
+        foreach ($this->attributesByType(['select', 'multiselect'], true) as $type => $attributeIds) {
             foreach ($connection->fetchAll(
                 $connection->select()
                     ->from($this->table('catalog_product_entity_' . $type), ['entity_id', 'value'])
@@ -429,9 +459,11 @@ class RelatedDataReader
 
     /**
      * @param string[] $inputs Frontend inputs, empty for all
+     * @param bool $options Only attributes whose values are option ids. Visibility, status or a tax class are
+     *     numbers too, with labels from their own source models: a renamed option with the same id is not theirs.
      * @return array<string, int[]> backend type => product attribute ids
      */
-    private function attributesByType(array $inputs = []): array
+    private function attributesByType(array $inputs = [], bool $options = false): array
     {
         $connection = $this->connection();
         $select = $connection->select()
@@ -441,6 +473,14 @@ class RelatedDataReader
             ->where('a.backend_type IN (?)', ['varchar', 'int', 'decimal', 'text', 'datetime']);
         if (!empty($inputs)) {
             $select->where('a.frontend_input IN (?)', $inputs);
+        }
+        if ($options) {
+            // The options' own source, or the default one; another source that keeps options is told by its options.
+            $select->where(
+                "IFNULL(a.source_model, '') IN (?) OR a.attribute_id IN ("
+                . $connection->select()->distinct()->from($this->table('eav_attribute_option'), ['attribute_id']) . ')',
+                ['', Table::class]
+            );
         }
 
         $byType = [];
