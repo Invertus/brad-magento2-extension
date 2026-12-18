@@ -59,6 +59,10 @@ waits while a full sync runs. What BradSearch has not read after 30 minutes is s
 rests first: 10 minutes, then longer each time, up to 6 hours. `var/log/bradsearch.log` names the store view. When that
 repeats, check that your BradSearch application has this store view, or switch its check off.
 
+BradSearch takes a limited number of pushes a minute from a store. The check pushes to a store at most every 12 seconds,
+leaving the rest to real-time sync. When BradSearch still refuses a push for coming too often (HTTP 429), the check waits
+as long as BradSearch's `Retry-After` says, at most 10 minutes; real-time sync sends those products with its next run.
+
 When very many products, categories or options are gone at once, the check holds those deletions back and shows an admin
 message. If they really were deleted, run `bin/magento bradsearch:catalog-check:accept`. It shows how many each store
 view holds and asks first; `--yes` or `--no-interaction` skips the question.

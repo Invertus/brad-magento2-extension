@@ -48,6 +48,33 @@ class SyncCronTest extends IntegrationTestCase
     }
 
     /**
+     * BradSearch limits how often a store is told of changes: the products of a push it refuses for that go with the
+     * next run, as after a failure.
+     */
+    public function testAPushRefusedForComingTooOftenIsSentAgainByTheNextRun(): void
+    {
+        $this->resetBradSearch();
+        $this->stubBradSearch([
+            'request' => ['method' => 'POST', 'urlPath' => self::WEBHOOK_PATH],
+            'response' => ['status' => 429, 'headers' => ['Retry-After' => '60'], 'jsonBody' => ['message' => 'Too Many Attempts.']],
+        ]);
+        $this->renameProduct('BRAD-IT-BETA');
+        $this->runSync();
+        $this->assertCount(1, $this->webhookRequests());
+
+        $this->resetBradSearch();
+        $this->stubBradSearch([
+            'request' => ['method' => 'POST', 'urlPath' => self::WEBHOOK_PATH],
+            'response' => ['status' => 200, 'jsonBody' => ['status' => 'ok']],
+        ]);
+        $this->runSync();
+
+        $requests = $this->webhookRequests();
+        $this->assertCount(1, $requests);
+        $this->assertSame(['product_ids' => [$this->productId('BRAD-IT-BETA')]], json_decode($requests[0]['body'], true));
+    }
+
+    /**
      * Change the product's name in the database. Magento's triggers log the row change in the changelog, as
      * they do for a product save. The name keeps its words, so the product stays findable by them.
      */

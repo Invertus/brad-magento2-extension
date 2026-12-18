@@ -32,6 +32,11 @@ class SendCheckedProducts
     private const RUN_SECONDS = 50;
 
     /**
+     * The longest wait BradSearch can ask for after refusing a push for coming too often: the rest after a failure
+     */
+    private const MAX_RATE_LIMIT_WAIT = 600;
+
+    /**
      * @var CatalogCheckStores
      */
     private CatalogCheckStores $stores;
@@ -134,8 +139,10 @@ class SendCheckedProducts
             }
             $end = time() + $this->runSeconds;
             do {
-                $storeId = $this->nextStore($destinations);
-                while (!$this->gate->isOpen(time())) {
+                // Waited for also when every store with products waiting was pushed only seconds ago
+                $storeId = $this->nextStore($destinations, false);
+                while (!$this->gate->isOpen(time())
+                    || ($storeId !== null && $this->nextStore($destinations) === null)) {
                     if ($storeId === null || time() >= $end) {
                         return;
                     }
@@ -185,13 +192,19 @@ class SendCheckedProducts
 
     /**
      * @param array<int, string> $destinations store id => destination
+     * @param bool $paced Whether a store pushed less than a few seconds ago waits
      * @return int|null
      */
-    private function nextStore(array $destinations): ?int
+    private function nextStore(array $destinations, bool $paced = true): ?int
     {
-        $waiting = array_flip($this->queue->waiting(array_keys($destinations)));
+        $waiting = array_intersect_key($destinations, array_flip($this->queue->waiting(array_keys($destinations))));
+        if ($paced) {
+            $waiting = array_filter($waiting, function (string $destination): bool {
+                return $this->order->mayPush($destination, time());
+            });
+        }
 
-        return $this->order->next(array_intersect_key($destinations, $waiting), time());
+        return $this->order->next($waiting, time());
     }
 
     /**
@@ -203,22 +216,25 @@ class SendCheckedProducts
      */
     private function sendNext(int $storeId, array $destinations): void
     {
+        $destination = $destinations[$storeId];
         // Store views with one webhook and token are one store in BradSearch: a push from any of them makes
         // it read every language, so the batch goes once for all of them.
-        $destination = $destinations[$storeId];
         $storeIds = array_values(array_filter(
             array_keys($destinations, $destination, true),
             function (int $storeId): bool {
                 return !$this->order->isResting((string)$storeId, time());
             }
         ));
+        $wait = null;
         try {
             $next = $this->queue->next($storeId, $this->order->after($storeId), $storeIds, self::BATCH_SIZE);
             if (empty($next[$storeId])) {
                 return;
             }
             $this->order->taken($storeId, max(array_keys($next[$storeId])));
-            $sent = $this->send($storeId, $next, $storeIds);
+            $sent = $this->send($storeId, $next, $storeIds, $destination);
+            // Read here: after an error before the push it would be an earlier push's.
+            $wait = $sent ? null : $this->webhookNotifier->rateLimitWait();
         } catch (\Throwable $e) {
             $this->logger->error('BradSearch Catalog check: A batch could not be sent, will retry', [
                 'store_id' => $storeId,
@@ -229,6 +245,8 @@ class SendCheckedProducts
 
         if ($sent) {
             $this->order->succeeded($destination);
+        } elseif ($wait !== null) {
+            $this->order->rest($destination, time() + min(self::MAX_RATE_LIMIT_WAIT, $wait));
         } else {
             $this->order->failed($destination, time());
         }
@@ -238,9 +256,10 @@ class SendCheckedProducts
      * @param int $storeId
      * @param array<int, array<int, array{forced: bool, deleted: bool, token: string}>> $next From the queue
      * @param int[] $storeIds Store views BradSearch reads the push for
+     * @param string $destination
      * @return bool False when the push failed
      */
-    private function send(int $storeId, array $next, array $storeIds): bool
+    private function send(int $storeId, array $next, array $storeIds, string $destination): bool
     {
         // Hashed again: real-time sync may have sent some of them since the check.
         $filtered = $this->changeFilter->filter(
@@ -261,6 +280,7 @@ class SendCheckedProducts
                 $claims[$id] = $this->changeFilter->claim($result['stored'], $result['hashes'], $id);
             }
             $this->gate->close($productIds, $this->deletedAmong($next, $productIds), $storeIds, time());
+            $this->order->pushed($destination, time());
             if (!$this->webhookNotifier->notify($productIds, $storeId, 0, true)) {
                 // After a timeout BradSearch may be reading the batch all the same, so the gate stays closed then.
                 if ($this->webhookNotifier->wasRefused()) {

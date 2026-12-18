@@ -29,6 +29,11 @@ class WebhookNotifier
      */
     private const HEADER_CHANGES_ONLY = 'X-BradSearch-Changes-Only';
 
+    /**
+     * BradSearch counts a store's pushes per minute: without a Retry-After, the next window is at most this far away
+     */
+    private const RATE_LIMIT_WAIT = 60;
+
     private const TIMEOUT = 30;
     private const CONNECT_TIMEOUT = 10;
 
@@ -56,6 +61,11 @@ class WebhookNotifier
      * @var bool
      */
     private bool $refused = false;
+
+    /**
+     * @var int|null
+     */
+    private ?int $rateLimitWait = null;
 
     /**
      * @param Curl $curl
@@ -113,6 +123,16 @@ class WebhookNotifier
     }
 
     /**
+     * Whether BradSearch refused the last push because the store was told of changes too often, and for how long
+     *
+     * @return int|null Seconds to wait, as its Retry-After says; null when it did not refuse for that
+     */
+    public function rateLimitWait(): ?int
+    {
+        return $this->rateLimitWait;
+    }
+
+    /**
      * Send webhook notification with changed product IDs
      *
      * @param array $productIds Array of product IDs that changed
@@ -131,6 +151,7 @@ class WebhookNotifier
         $webhookUrl = $this->getWebhookUrl($storeId);
         $secureToken = $this->getSecureToken($storeId);
         $this->refused = false;
+        $this->rateLimitWait = null;
 
         if (empty($webhookUrl)) {
             $this->refused = true;
@@ -164,6 +185,9 @@ class WebhookNotifier
             }
 
             $this->refused = $statusCode >= 400 && $statusCode < 500;
+            if ($statusCode === 429) {
+                $this->rateLimitWait = $this->retryAfter();
+            }
             $this->logger->error('BradSearch: Webhook notification failed', [
                 'store_id' => $storeId,
                 'product_count' => count($productIds),
@@ -181,6 +205,20 @@ class WebhookNotifier
             ]);
             return false;
         }
+    }
+
+    /**
+     * @return int Seconds: Retry-After is a number of them or a date
+     */
+    private function retryAfter(): int
+    {
+        $value = trim((string)(array_change_key_case($this->curl->getHeaders())['retry-after'] ?? ''));
+        if (ctype_digit($value)) {
+            return (int)$value;
+        }
+        $time = $value === '' ? false : strtotime($value);
+
+        return $time === false ? self::RATE_LIMIT_WAIT : max(0, $time - time());
     }
 
     /**

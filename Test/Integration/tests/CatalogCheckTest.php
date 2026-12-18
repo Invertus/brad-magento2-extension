@@ -487,6 +487,33 @@ class CatalogCheckTest extends IntegrationTestCase
         $this->assertSame([], $this->queuedIds());
     }
 
+    /**
+     * BradSearch limits how often a store is told of changes. It says when to come back; the generic rest after a
+     * failure is ten minutes. The next push waits 12 seconds as well, so the catalog check leaves BradSearch's
+     * limit to real-time pushes.
+     */
+    public function testAPushRefusedForComingTooOftenIsSentWhenBradSearchSays(): void
+    {
+        $id = $this->productId('BRAD-IT-BETA');
+        $this->changeNameWithoutTriggers('BRAD-IT-BETA');
+        $this->resetBradSearch();
+        $this->answer(429, 0, ['Retry-After' => '2']);
+        $this->checkAndSend();
+        $this->assertSame([(string)$id], $this->queuedIds());
+        $order = json_decode((string)$this->flag('bradsearch_catalog_check_order'), true);
+        $this->assertSame([0], array_column($order['failed'], 'times'), 'not counted as a failure');
+
+        sleep(3);
+        $this->resetBradSearch();
+        $this->answer(200);
+        $start = time();
+        $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
+
+        $this->assertSame([[$id]], $this->pushedIds());
+        $this->assertSame([], $this->queuedIds());
+        $this->assertGreaterThanOrEqual(12 - 4, time() - $start, '12 seconds after the refused push');
+    }
+
     public function testAProductChangedAgainAfterThePushIsSentAgain(): void
     {
         $id = $this->productId('BRAD-IT-BETA');
@@ -974,15 +1001,21 @@ class CatalogCheckTest extends IntegrationTestCase
                 product_tax_class_id) VALUES (@rate, LAST_INSERT_ID(), 3, 2)");
     }
 
-    private function answer(int $status, int $delay = 0): void
+    /**
+     * @param array<string, string> $headers
+     */
+    private function answer(int $status, int $delay = 0, array $headers = []): void
     {
         $this->stubBradSearch([
             'request' => ['method' => 'POST', 'urlPath' => self::WEBHOOK_PATH],
-            'response' => [
+            'response' => array_filter([
                 'status' => $status,
                 'jsonBody' => ['status' => 'ok'],
                 'fixedDelayMilliseconds' => $delay,
-            ],
+                'headers' => $headers,
+            ], static function ($value): bool {
+                return $value !== [];
+            }),
         ]);
     }
 

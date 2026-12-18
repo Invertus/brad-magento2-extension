@@ -83,4 +83,30 @@ class SendOrderTest extends TestCase
         $this->order->succeeded('2');
         $this->assertSame(2, $this->order->next([2 => 'a'], 1));
     }
+
+    /**
+     * A store BradSearch asked to wait has not failed: the wait is BradSearch's, and a later failure rests as a first one.
+     */
+    public function testAStoreAskedToWaitRestsThatLongAndCountsNoFailure(): void
+    {
+        $this->order->rest('a', 30);
+        $this->assertNull($this->order->next([1 => 'a'], 29));
+        $this->assertSame(1, $this->order->next([1 => 'a'], 30));
+
+        $this->order->failed('a', 100);
+        $this->assertSame(1, $this->order->next([1 => 'a'], 700));
+    }
+
+    /**
+     * Half of the 10 pushes a minute BradSearch takes for a store; the other half is for real-time sync.
+     */
+    public function testAStoreIsPushedAtMostEvery12Seconds(): void
+    {
+        $this->assertTrue($this->order->mayPush('a', 0));
+        $this->order->pushed('a', 100);
+
+        $this->assertFalse($this->order->mayPush('a', 111));
+        $this->assertTrue($this->order->mayPush('b', 111));
+        $this->assertTrue($this->order->mayPush('a', 112));
+    }
 }

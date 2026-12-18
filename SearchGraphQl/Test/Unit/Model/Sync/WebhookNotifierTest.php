@@ -24,6 +24,9 @@ class WebhookNotifierTest extends TestCase
 
     private int $status = 200;
 
+    /** @var array<string, string> Of the answer */
+    private array $answerHeaders = [];
+
     protected function setUp(): void
     {
         $this->curl = $this->createMock(Curl::class);
@@ -34,6 +37,9 @@ class WebhookNotifierTest extends TestCase
             return $this->status;
         });
         $this->curl->method('getBody')->willReturn('{}');
+        $this->curl->method('getHeaders')->willReturnCallback(function (): array {
+            return $this->answerHeaders;
+        });
     }
 
     public function testAFilteredPushSaysSo(): void
@@ -80,6 +86,38 @@ class WebhookNotifierTest extends TestCase
         // No webhook URL in store view 2.
         $notifier->notify([11], 2, 500, true);
         $this->assertTrue($notifier->wasRefused());
+    }
+
+    /**
+     * BradSearch limits how often a store is told of changes. Its Retry-After says when to push again; seconds or a
+     * date, under any letter case; a minute when it is missing, the window the limit counts in.
+     */
+    public function testA429SaysHowLongToWait(): void
+    {
+        $notifier = $this->notifier();
+        $this->status = 429;
+        foreach ([
+            ['Retry-After' => '30'],
+            ['retry-after' => '30'],
+            ['Retry-After' => gmdate('D, d M Y H:i:s', time() + 30) . ' GMT'],
+        ] as $headers) {
+            $this->answerHeaders = $headers;
+            $this->assertFalse($notifier->notify([11], 1, 500, true));
+            $this->assertEqualsWithDelta(30, $notifier->rateLimitWait(), 1, json_encode($headers));
+        }
+        $this->answerHeaders = [];
+        $notifier->notify([11], 1, 500, true);
+        $this->assertSame(60, $notifier->rateLimitWait());
+        $this->answerHeaders = ['Retry-After' => 'soon'];
+        $notifier->notify([11], 1, 500, true);
+        $this->assertSame(60, $notifier->rateLimitWait());
+
+        foreach ([200, 401, 503] as $status) {
+            $this->status = $status;
+            $this->answerHeaders = ['Retry-After' => '30'];
+            $notifier->notify([11], 1, 500, true);
+            $this->assertNull($notifier->rateLimitWait(), (string)$status);
+        }
     }
 
     /**

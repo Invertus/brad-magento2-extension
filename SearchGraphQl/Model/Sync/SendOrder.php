@@ -22,6 +22,12 @@ class SendOrder
     private const MAX_RETRY_SECONDS = 21600;
 
     /**
+     * BradSearch takes 10 pushes a minute from a store: the catalog check uses at most half, real-time sync needs
+     * the rest.
+     */
+    private const PUSH_SECONDS = 12;
+
+    /**
      * @var FlagManager
      */
     private FlagManager $flagManager;
@@ -90,6 +96,44 @@ class SendOrder
     }
 
     /**
+     * Rests as long as BradSearch asked, without counting a failure
+     *
+     * @param string $of A destination
+     * @param int $until
+     * @return void
+     */
+    public function rest(string $of, int $until): void
+    {
+        $order = $this->order();
+        $order['failed'][$of] = ['times' => $order['failed'][$of]['times'] ?? 0, 'until' => $until];
+        $this->flagManager->saveFlag(self::FLAG, $order);
+    }
+
+    /**
+     * @param string $destination
+     * @param int $now
+     * @return void
+     */
+    public function pushed(string $destination, int $now): void
+    {
+        $order = $this->order();
+        $order['pushed'][$destination] = $now;
+        $this->flagManager->saveFlag(self::FLAG, $order);
+    }
+
+    /**
+     * @param string $destination
+     * @param int $now
+     * @return bool
+     */
+    public function mayPush(string $destination, int $now): bool
+    {
+        $pushed = $this->order()['pushed'][$destination] ?? null;
+
+        return $pushed === null || $now >= $pushed + self::PUSH_SECONDS;
+    }
+
+    /**
      * @param string $of A destination that did not take a push, or the id of a store view that did not read one
      * @param int $now
      * @return void
@@ -117,12 +161,12 @@ class SendOrder
     }
 
     /**
-     * @return array{last: int, after: array<int, int>, failed: array<int|string, array{times: int, until: int}>}
+     * @return array{last: int, after: array<int, int>, failed: array<int|string, array{times: int, until: int}>, pushed: array<string, int>}
      */
     private function order(): array
     {
         $order = $this->flagManager->getFlagData(self::FLAG);
 
-        return (is_array($order) ? $order : []) + ['last' => 0, 'after' => [], 'failed' => []];
+        return (is_array($order) ? $order : []) + ['last' => 0, 'after' => [], 'failed' => [], 'pushed' => []];
     }
 }

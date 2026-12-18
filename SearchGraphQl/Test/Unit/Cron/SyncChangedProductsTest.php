@@ -217,6 +217,24 @@ class SyncChangedProductsTest extends TestCase
         $this->assertSame([], $this->savedVersions);
     }
 
+    /**
+     * BradSearch limits how often a store is told of changes: a push it refuses for that is retried as a failed one
+     */
+    public function testARateLimitedNotificationStoresNoHashAndKeepsTheCursorAndTheMarks(): void
+    {
+        $this->marks[1] = [11 => 't11'];
+        $this->resendProducts->expects($this->never())->method('clear');
+        $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [11], 'moved_for_parents' => [11], 'hashes' => [11 => 'h11'], 'stored' => []]]);
+        $this->notifier->method('notify')->willReturn(false);
+        $this->notifier->method('wasRefused')->willReturn(true);
+        $this->notifier->method('rateLimitWait')->willReturn(60);
+        $this->changeFilter->expects($this->never())->method('store');
+
+        $this->cron([1])->execute();
+
+        $this->assertSame([], $this->savedVersions);
+    }
+
     public function testNoChangedProductMovesTheCursorWithoutNotifying(): void
     {
         $this->changeFilter->method('filter')->willReturn([1 => ['changed' => [], 'moved_for_parents' => [], 'hashes' => [], 'stored' => []]]);

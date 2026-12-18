@@ -55,6 +55,8 @@ class SendCheckedProductsTest extends TestCase
 
     private bool $refused = false;
 
+    private ?int $rateLimitWait = null;
+
     private bool $read = true;
 
     /** @var int[]|null Store views BradSearch reads a batch for, null for all */
@@ -99,6 +101,9 @@ class SendCheckedProductsTest extends TestCase
         });
         $this->notifier->method('wasRefused')->willReturnCallback(function (): bool {
             return $this->refused;
+        });
+        $this->notifier->method('rateLimitWait')->willReturnCallback(function (): ?int {
+            return $this->rateLimitWait;
         });
         $this->lock = $this->createMock(LockManagerInterface::class);
     }
@@ -201,6 +206,93 @@ class SendCheckedProductsTest extends TestCase
 
         $this->assertSame(['claim 1 10', 'push 1 10', 'claim 3 10', 'push 3 10', 'store 3 10'], $this->steps);
         $this->assertSame([1], array_keys($this->queued));
+    }
+
+    /**
+     * Not the rest after a failure, which is ten minutes and longer each time
+     */
+    public function testAStoreBradSearchAsksToWaitWaitsAsLongAsItSaysAndKeepsItsProducts(): void
+    {
+        $this->queued = [1 => [10 => $this->mark('t')]];
+        $this->everythingIsChanged();
+        $this->read = false;
+        $this->refused = true;
+        $this->rateLimitWait = 30;
+        $this->answer = static function (): bool {
+            return false;
+        };
+
+        $this->send();
+
+        $this->assertSame([1], array_keys($this->queued));
+        $this->assertTrue($this->gate->isOpen(time()));
+        $this->assertTrue($this->order->isResting('a', time() + 28));
+        $this->assertFalse($this->order->isResting('a', time() + 31));
+    }
+
+    public function testAWaitBradSearchAsksForIsAtMostTenMinutes(): void
+    {
+        $this->queued = [1 => [10 => $this->mark('t')]];
+        $this->everythingIsChanged();
+        $this->refused = true;
+        $this->rateLimitWait = 86400;
+        $this->answer = static function (): bool {
+            return false;
+        };
+
+        $this->send();
+
+        $this->assertTrue($this->order->isResting('a', time() + 590));
+        $this->assertFalse($this->order->isResting('a', time() + 601));
+    }
+
+    /**
+     * BradSearch reads a batch back within seconds on a small shop; pushed as fast, the catalog check would use up
+     * what BradSearch takes from a store in a minute and real-time pushes would be refused.
+     */
+    public function testAStoreIsPushedAgainOnlyAfter12Seconds(): void
+    {
+        $this->queued = [1 => [10 => $this->mark('t')], 3 => [10 => $this->mark('t')]];
+        $this->everythingIsChanged();
+        $this->order->pushed('a', time());
+
+        $this->send(2);
+
+        $this->assertSame(['claim 3 10', 'push 3 10', 'store 3 10'], $this->steps);
+        $this->assertFalse($this->order->mayPush('b', time()), 'a push is noted');
+
+        $this->order->pushed('a', time() - 12);
+        $this->send();
+
+        $this->assertSame('push 1 10', $this->steps[4]);
+    }
+
+    /**
+     * Not the end of the run: the minute is not lost
+     */
+    public function testARunWaitsForAStorePushedSecondsAgo(): void
+    {
+        $this->queued = [1 => [10 => $this->mark('t')]];
+        $this->everythingIsChanged();
+        $this->order->pushed('a', time() - 11);
+
+        $this->send(3);
+
+        $this->assertSame(['claim 1 10', 'push 1 10', 'store 1 10'], $this->steps);
+    }
+
+    /**
+     * What the notifier says of a push refused for coming too often is of the last push: here there was none
+     */
+    public function testABatchThatFailsBeforeItsPushRestsAsAFailure(): void
+    {
+        $this->queued = [1 => [10 => $this->mark('t')]];
+        $this->rateLimitWait = 30;
+        $this->filter->method('filter')->willThrowException(new \RuntimeException('deadlock'));
+
+        $this->send();
+
+        $this->assertTrue($this->order->isResting('a', time() + 100));
     }
 
     public function testABatchThatCannotBeComparedStaysQueuedAndTheNextStoreGoesOn(): void
