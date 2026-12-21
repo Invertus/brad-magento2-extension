@@ -95,4 +95,7 @@ page is being built, and what is made and undone without BradSearch reading the 
 BradSearch right. Where the check only reports, or is off, this comparison is not made.
 
 A real-time push is done once BradSearch has accepted it. Unlike the nightly check, real-time sync does not notice when
-BradSearch then fails to read the products. A BradSearch version that keeps accepted pushes does not lose them.
+BradSearch then fails to read the products. From extension 2.4.0 BradSearch must run its release with durable live sync
+(BRD-1580), which keeps an accepted push until its products are in search; BradSearch releases it first. With an older
+BradSearch such a product stays missing until it changes again or a full sync runs: it was recorded as sent, so the
+nightly check does not see it either.

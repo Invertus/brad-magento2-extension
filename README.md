@@ -9,6 +9,18 @@ Magento 2 modules for integrating BradSearch with your store's GraphQL layer.
 - Magento 2.4.x
 - PHP 7.4, 8.1, 8.2, 8.3, 8.4, or 8.5 (PHP 8.5 needs Magento 2.4.9)
 - Composer 2.x
+- From 2.4.0: the BradSearch release with durable live sync (BRD-1580). BradSearch releases it before this extension.
+  With an older BradSearch, a change BradSearch accepted but then failed to put in search stays missing until the
+  product changes again or a full sync runs: the extension records it as sent once BradSearch accepts it, so neither
+  live sync nor the nightly check sends it again. An older BradSearch also takes only 10 pushes a minute from a store,
+  so pushes are refused more often and products reach search later; none of them are lost.
+
+### Release order
+
+1. BradSearch with durable live sync.
+2. This extension, tagged 2.4.0. No other change may take the 2.4.0 tag.
+3. The Verkter price adapter, together with the extension or after it, never before. It requires
+   `bradsearch/magento-extension` ^2.4.
 
 ## Installation
 
@@ -60,8 +72,10 @@ rests first: 10 minutes, then longer each time, up to 6 hours. `var/log/bradsear
 repeats, check that your BradSearch application has this store view, or switch its check off.
 
 BradSearch takes a limited number of pushes a minute from a store. The check pushes to a store at most every 12 seconds,
-leaving the rest to real-time sync. When BradSearch still refuses a push for coming too often (HTTP 429), the check waits
-as long as BradSearch's `Retry-After` says, at most 10 minutes; real-time sync sends those products with its next run.
+leaving the rest to real-time sync. When BradSearch still refuses one of the check's pushes for coming too often (HTTP
+429), the check waits as long as BradSearch's `Retry-After` says, at most 10 minutes, and then sends the batch again;
+its products stay in the check's queue meanwhile, real-time sync does not send them. A refused real-time push is sent
+again by real-time sync's next run, as after any failure.
 
 When very many products, categories or options are gone at once, the check holds those deletions back and shows an admin
 message. If they really were deleted, run `bin/magento bradsearch:catalog-check:accept`. It shows how many each store
