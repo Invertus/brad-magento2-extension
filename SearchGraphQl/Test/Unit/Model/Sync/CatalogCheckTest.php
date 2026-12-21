@@ -386,37 +386,55 @@ class CatalogCheckTest extends TestCase
 
     public function testManyDeletionsAtOnceAreHeldAndTheRestIsStillSent(): void
     {
-        $check = $this->check(range(1, 300), [1 => range(1, 600)]);
-        $this->changed(range(290, 600));
+        $check = $this->check(range(1, 300), [1 => range(1, 900)]);
+        $this->changed(range(290, 900));
 
         $counts = $check->check([1], [1], []);
 
         $this->assertSame(
-            ['queue 1 ' . implode(',', range(290, 300)), 'hold 1 ' . implode(',', range(301, 600))],
+            ['queue 1 ' . implode(',', range(290, 300)), 'hold 1 ' . implode(',', range(301, 900))],
             $this->writes
         );
-        $this->assertSame(300, $counts[1]['deletions_held']);
+        $this->assertSame(600, $counts[1]['deletions_held']);
         $this->assertSame(0, $counts[1]['deleted']);
         $this->assertSame(11, $counts[1]['different']);
     }
 
     /**
-     * BradSearch holds real-time deletions above 1% of the store and at least 100 as well.
+     * BradSearch holds real-time deletions above 1% of the store and at least 500 in 24 hours as well.
      */
-    public function testAHundredDeletionsAreSentAndOneMoreIsNot(): void
+    public function testFiveHundredDeletionsAreSentAndOneMoreIsNot(): void
     {
-        $check = $this->check([1], [1 => range(2, 101)]);
-        $this->changed(range(2, 101));
+        $check = $this->check([1], [1 => range(2, 501)]);
+        $this->changed(range(2, 501));
         $check->check([1], [1], []);
-        $this->assertSame(['queue deleted 1 ' . implode(',', range(2, 101))], $this->writes);
+        $this->assertSame(['queue deleted 1 ' . implode(',', range(2, 501))], $this->writes);
 
         $this->writes = [];
-        $check = $this->check([1], [1 => range(2, 102)]);
         $this->filter = $this->createMock(ChangeFilter::class);
-        $this->changed(range(2, 102));
-        $check = $this->check([1], [1 => range(2, 102)]);
+        $this->changed(range(2, 502));
+        $check = $this->check([1], [1 => range(2, 502)]);
         $check->check([1], [1], []);
-        $this->assertSame(['hold 1 ' . implode(',', range(2, 102))], $this->writes);
+        $this->assertSame(['hold 1 ' . implode(',', range(2, 502))], $this->writes);
+    }
+
+    /**
+     * Above 50,000 products the share decides: 1% of the products checked, the gone ones included
+     */
+    public function testInALargeCatalogOnePercentIsSentAndOneMoreIsNot(): void
+    {
+        $catalog = range(1, 59400);
+        $check = $this->check($catalog, [1 => range(1, 60000)]);
+        $this->changed(range(59401, 60000));
+        $check->check([1], [1], []);
+        $this->assertSame(['queue deleted 1 ' . implode(',', range(59401, 60000))], $this->writes);
+
+        $this->writes = [];
+        $this->filter = $this->createMock(ChangeFilter::class);
+        $this->changed(range(59400, 60000));
+        $check = $this->check(range(1, 59399), [1 => range(1, 60000)]);
+        $check->check([1], [1], []);
+        $this->assertSame(['hold 1 ' . implode(',', range(59400, 60000))], $this->writes);
     }
 
     public function testALaterDeletionIsSentWhileEarlierOnesAreHeld(): void
@@ -445,13 +463,13 @@ class CatalogCheckTest extends TestCase
 
     public function testInReportModeManyDeletionsAreHeldTooAndNoneIsQueued(): void
     {
-        $check = $this->check([1], [1 => range(1, 150)]);
-        $this->changed(range(2, 150));
+        $check = $this->check([1], [1 => range(1, 600)]);
+        $this->changed(range(2, 600));
 
         $counts = $check->check([1], [], []);
 
-        $this->assertSame(['hold 1 ' . implode(',', range(2, 150))], $this->writes);
-        $this->assertSame(149, $counts[1]['deletions_held']);
+        $this->assertSame(['hold 1 ' . implode(',', range(2, 600))], $this->writes);
+        $this->assertSame(599, $counts[1]['deletions_held']);
     }
 
     /**

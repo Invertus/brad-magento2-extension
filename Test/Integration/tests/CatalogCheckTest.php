@@ -788,11 +788,11 @@ class CatalogCheckTest extends IntegrationTestCase
 
     public function testManyDeletionsWaitUntilTheyAreAcceptedAndALaterOneDoesNot(): void
     {
-        for ($i = 0; $i < 102; $i++) {
+        for ($i = 0; $i < 502; $i++) {
             $this->db()->exec("INSERT INTO catalog_product_entity (attribute_set_id, type_id, sku)
                 VALUES (4, 'simple', 'CHECK-GONE-$i')");
         }
-        $last = $this->productId('CHECK-GONE-101');
+        $last = $this->productId('CHECK-GONE-501');
         $this->runCli('bradsearch:catalog-check:baseline');
         $this->withoutTriggers('catalog_product_entity', static function (\PDO $db) use ($last): void {
             $db->exec("DELETE FROM catalog_product_entity WHERE sku LIKE 'CHECK-GONE-%' AND entity_id <> $last");
@@ -813,7 +813,7 @@ class CatalogCheckTest extends IntegrationTestCase
         $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
         $this->openGate();
         $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
-        $this->assertSame(103, count(array_merge(...$this->pushedIds())));
+        $this->assertSame(503, count(array_merge(...$this->pushedIds())));
         $this->assertSame([], json_decode((string)$this->flag('bradsearch_catalog_check_notices'), true));
     }
 

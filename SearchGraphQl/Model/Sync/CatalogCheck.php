@@ -32,12 +32,13 @@ class CatalogCheck
      * real-time deletions in 24 hours.
      */
     private const MAX_DELETED_SHARE = 0.01;
-    private const MAX_DELETED_MINIMUM = 100;
+    private const MAX_DELETED_MINIMUM = 500;
 
     /**
-     * Categories, options and attributes: most of them gone at once
+     * Categories, options and attributes: most of them gone at once, and more than the minimum
      */
     private const MAX_NAMES_GONE_SHARE = 0.5;
+    private const MAX_NAMES_GONE_MINIMUM = 100;
 
     private const COUNTS = [
         'checked' => 0, 'different' => 0, 'no_stored_hash' => 0, 'related' => 0, 'deleted' => 0,
@@ -360,7 +361,7 @@ class CatalogCheck
             }
             $gone = ($goneByState['accepted'] ?? []) + ($goneByState['new'] ?? []);
             $new = $goneByState['new'] ?? [];
-            if (count($new) > max(self::MAX_DELETED_MINIMUM, count($stored) * self::MAX_NAMES_GONE_SHARE)) {
+            if (count($new) > max(self::MAX_NAMES_GONE_MINIMUM, count($stored) * self::MAX_NAMES_GONE_SHARE)) {
                 $this->logger->error(
                     'BradSearch Catalog check: Most entries are gone at once, held back. If they really were '
                     . 'deleted, run bradsearch:catalog-check:accept',

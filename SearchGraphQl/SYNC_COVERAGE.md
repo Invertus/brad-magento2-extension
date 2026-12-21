@@ -63,11 +63,11 @@ Whether a product is returned at all: status, visibility, website and existence 
 ## Deletions
 
 A product gone from the catalog is sent like a change. When more than 1% of a store view's products, and more than
-100, are gone since the last check, those deletions are held and everything else is still sent. The same goes for
+500, are gone since the last check, those deletions are held and everything else is still sent. The same goes for
 categories, options and attributes when more than half of a type, and more than 100, are gone. An admin sees a system
 message; `bin/magento bradsearch:catalog-check:accept` sends them. A product that comes back is taken off the list.
 
-BradSearch has its own limit for real-time deletions, 1% of the store and at least 100 in 24 hours. Above it BradSearch
+BradSearch has its own limit for real-time deletions, 1% of the store and at least 500 in 24 hours. Above it BradSearch
 accepts the push, and keeps the products in search until someone approves the deletion there. The extension counts such
 a deletion as sent and does not send it again: BradSearch keeps its own list of them. So after `accept` many deletions
 can need a second approval in BradSearch.
