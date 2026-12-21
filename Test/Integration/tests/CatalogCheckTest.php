@@ -54,6 +54,9 @@ class CatalogCheckTest extends IntegrationTestCase
         $this->db()->exec("DELETE FROM catalog_category_entity WHERE path = 'check'");
         $this->db()->exec('DELETE FROM catalog_product_entity_tier_price');
         $this->db()->exec("DELETE FROM url_rewrite WHERE request_path IN ('check-old', 'check-other')");
+        // Tests prefix a product's URL; left there, every run of the suite made it longer until it no longer fit
+        $this->db()->exec("UPDATE url_rewrite SET request_path = REGEXP_REPLACE(request_path, '^((check|crash)-)+', '')
+            WHERE entity_type = 'product' AND request_path REGEXP '^(check|crash)-'");
         $this->db()->exec("UPDATE eav_attribute SET frontend_input = 'text' WHERE attribute_code = 'meta_title'");
         $this->db()->exec("DELETE FROM catalog_category_entity_varchar WHERE value LIKE 'check-category%'");
         $this->db()->exec("UPDATE catalog_category_entity_varchar SET value = REPLACE(value, ' check-new', '')
