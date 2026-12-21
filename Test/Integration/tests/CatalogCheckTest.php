@@ -809,10 +809,10 @@ class CatalogCheckTest extends IntegrationTestCase
         $this->assertSame([[$this->productId('BRAD-IT-BETA'), $last]], $this->pushedIds());
 
         $this->runCli('bradsearch:catalog-check:accept --no-interaction');
-        $this->openGate();
-        $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
-        $this->openGate();
-        $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
+        for ($run = 0; $run < 6; $run++) {
+            $this->openGate();
+            $this->runCronJob(self::GROUP, 'bradsearch_send_checked_products');
+        }
         $this->assertSame(503, count(array_merge(...$this->pushedIds())));
         $this->assertSame([], json_decode((string)$this->flag('bradsearch_catalog_check_notices'), true));
     }
