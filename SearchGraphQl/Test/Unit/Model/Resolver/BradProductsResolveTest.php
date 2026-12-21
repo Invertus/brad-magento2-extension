@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace BradSearch\SearchGraphQl\Test\Unit\Model\Resolver;
 
 use ArrayIterator;
+use ArrayObject;
 use BradSearch\SearchGraphQl\Api\Data\CalculatedPriceInterface;
 use BradSearch\SearchGraphQl\Api\PriceCalculatorInterface;
 use BradSearch\SearchGraphQl\Model\Api\Auth\ApiKeyValidator;
@@ -114,42 +115,137 @@ class BradProductsResolveTest extends TestCase
         $this->resolve(['pageSize' => 2, 'currentPage' => 0]);
     }
 
-    public function testALaterPageStartsAtThePreviousPagesLastProductAndTheLastPageHasNoEnd(): void
+    public function testALaterPageReadsThePreviousPagesLastProductInTheSameQuery(): void
+    {
+        $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
+        $previous = $this->product(4);
+        $priced = [];
+        $this->priceCalculator->method('calculate')->willReturnCallback(
+            function (Product $product) use (&$priced) {
+                $priced[] = $product->getId();
+                return null;
+            }
+        );
+        $this->collectionYields([$previous, $this->product(5), $this->product(6)]);
+        $limits = $this->recordSelectLimits();
+        $this->collection->expects($this->never())->method('setPageSize');
+        $this->collection->expects($this->never())->method('setCurPage');
+        $this->collection->expects($this->never())->method('getConnection');
+        $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 4, 6);
+        $this->fetchRecorder->expects($this->never())->method('recordFailure');
+
+        $result = $this->resolve(['pageSize' => 2, 'currentPage' => 1]);
+
+        $this->assertSame([[3, 1]], $limits->getArrayCopy(), 'one row before the page, then the page');
+        $this->assertSame([5, 6], array_column($result['items'], 'entity_id'));
+        $this->assertSame([5, 6], $priced, 'the previous page\'s product is not priced');
+        $this->assertSame(0, $result['skipped_count']);
+    }
+
+    public function testAShortLaterPageLooksUpThePreviousPagesLastProduct(): void
     {
         $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
         $this->priceCalculator->method('calculate')->willReturn(null);
-        $this->collectionYields([$this->product(5)]);
-        $limits = [];
-        $select = $this->createMock(Select::class);
-        $select->method('limit')->willReturnCallback(function ($count, $offset) use ($select, &$limits) {
-            $limits[] = [$count, $offset];
-            return $select;
-        });
-        $select->method($this->logicalNot($this->equalTo('limit')))->willReturnSelf();
-        $this->collection->method('getSelect')->willReturn($select);
-        $connection = $this->createMock(AdapterInterface::class);
-        $connection->method('fetchOne')->willReturn('4');
-        $this->collection->method('getConnection')->willReturn($connection);
+        $this->collectionYields([$this->product(4), $this->product(5)]);
+        $limits = $this->previousLastLookupReturns('4');
         $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 4, null);
 
-        $this->resolve(['pageSize' => 2, 'currentPage' => 1]);
+        $result = $this->resolve(['pageSize' => 2, 'currentPage' => 1]);
 
-        $this->assertSame([[1, 1]], $limits);
+        $this->assertSame([[3, 1], [1, 1]], $limits->getArrayCopy(), 'the page, then the one row before it');
+        $this->assertSame([5], array_column($result['items'], 'entity_id'));
+    }
+
+    public function testAProductIsKeptWhenThePreviousPagesLastOneWasTakenOutAfterLoad(): void
+    {
+        $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
+        $this->priceCalculator->method('calculate')->willReturn(null);
+        // The query read 4, 5 and 6; a module then took 4 out, so 5 is the first row left.
+        $this->collectionYields([$this->product(5), $this->product(6)]);
+        $this->previousLastLookupReturns('4');
+        $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 4, null);
+
+        $result = $this->resolve(['pageSize' => 2, 'currentPage' => 1]);
+
+        $this->assertSame([5, 6], array_column($result['items'], 'entity_id'));
+    }
+
+    public function testOnlyTheFirstRowIsEverLeftOut(): void
+    {
+        $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
+        $this->priceCalculator->method('calculate')->willReturn(null);
+        $this->collectionYields([$this->product(4), $this->product(5), $this->product(6)]);
+        // The catalog changed between the page's query and the lookup, which now answers a product of the page.
+        $this->previousLastLookupReturns('5');
+        $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 4, null);
+
+        $result = $this->resolve(['pageSize' => 3, 'currentPage' => 1]);
+
+        $this->assertSame([4, 5, 6], array_column($result['items'], 'entity_id'));
+    }
+
+    public function testAnEmptyPageRightAfterTheLastProductStartsAtThatProduct(): void
+    {
+        $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
+        $this->collectionYields([$this->product(4)]);
+        $this->previousLastLookupReturns('4');
+        $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 4, null);
+
+        $result = $this->resolve(['pageSize' => 2, 'currentPage' => 1]);
+
+        $this->assertSame([], $result['items']);
     }
 
     public function testAPagePastTheEndStartsAtTheCollectionsLastProduct(): void
     {
         $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
         $this->collectionYields([]);
-        $select = $this->createMock(Select::class);
-        $select->method($this->anything())->willReturnSelf();
-        $this->collection->method('getSelect')->willReturn($select);
-        $connection = $this->createMock(AdapterInterface::class);
-        $connection->method('fetchOne')->willReturnOnConsecutiveCalls(false, '77');
-        $this->collection->method('getConnection')->willReturn($connection);
+        $this->previousLastLookupReturns(false, '77');
         $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 77, null);
 
         $this->resolve(['pageSize' => 2, 'currentPage' => 9]);
+    }
+
+    public function testALaterPageWithoutLiveSyncIsPagedByTheCollection(): void
+    {
+        $this->fetchRecorder->method('cursor')->willReturn(null);
+        $this->priceCalculator->method('calculate')->willReturn(null);
+        $this->collectionYields([$this->product(5), $this->product(6)]);
+        $this->collection->expects($this->once())->method('setPageSize')->with(2);
+        $this->collection->expects($this->once())->method('setCurPage')->with(2);
+        $this->collection->expects($this->never())->method('getSelect');
+
+        $result = $this->resolve(['pageSize' => 2, 'currentPage' => 1]);
+
+        $this->assertSame([5, 6], array_column($result['items'], 'entity_id'));
+    }
+
+    public function testNamedProductsOnALaterPageArePagedByTheCollection(): void
+    {
+        $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
+        $this->priceCalculator->method('calculate')->willReturn(null);
+        $this->collectionYields([$this->product(13)]);
+        $this->collection->expects($this->once())->method('setPageSize')->with(2);
+        $this->collection->expects($this->once())->method('setCurPage')->with(2);
+        $this->collection->expects($this->never())->method('getSelect');
+        $this->fetchRecorder->expects($this->once())->method('record');
+
+        $result = $this->resolve(
+            ['pageSize' => 2, 'currentPage' => 1, 'filter' => ['entity_id' => ['in' => ['11', '12', '13']]]]
+        );
+
+        $this->assertSame([13], array_column($result['items'], 'entity_id'));
+    }
+
+    public function testTheFirstPageIsPagedByTheCollection(): void
+    {
+        $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
+        $this->collectionYields([]);
+        $this->collection->expects($this->once())->method('setPageSize')->with(2);
+        $this->collection->expects($this->once())->method('setCurPage')->with(1);
+        $this->collection->expects($this->never())->method('getSelect');
+
+        $this->resolve(['pageSize' => 2, 'currentPage' => 0]);
     }
 
     public function testNothingIsRecordedWithoutALiveSyncCursor(): void
@@ -263,6 +359,43 @@ class BradProductsResolveTest extends TestCase
     {
         $this->collection->method('getIterator')->willReturn(new ArrayIterator($products));
         $this->collection->method('getSize')->willReturn(count($products));
+    }
+
+    /**
+     * What the lookup of the previous page's last product reads, one value per query. Fails the test when
+     * the lookup runs more or fewer queries than that.
+     *
+     * @param string|false ...$ids
+     * @return ArrayObject Every limit set on the select, as [count, offset]
+     */
+    private function previousLastLookupReturns(...$ids): ArrayObject
+    {
+        $limits = $this->recordSelectLimits();
+        $connection = $this->createMock(AdapterInterface::class);
+        $connection->expects($this->exactly(count($ids)))->method('fetchOne')
+            ->willReturnOnConsecutiveCalls(...$ids);
+        $this->collection->method('getConnection')->willReturn($connection);
+
+        return $limits;
+    }
+
+    /**
+     * The collection's select, recording every limit set on it as [count, offset]
+     */
+    private function recordSelectLimits(): ArrayObject
+    {
+        $limits = new ArrayObject();
+        $select = $this->createMock(Select::class);
+        $select->method('limit')->willReturnCallback(function ($count, $offset) use ($select, $limits) {
+            $limits[] = [$count, $offset];
+            return $select;
+        });
+        foreach (['reset', 'columns', 'order'] as $chained) {
+            $select->method($chained)->willReturnSelf();
+        }
+        $this->collection->method('getSelect')->willReturn($select);
+
+        return $limits;
     }
 
     private function product(int $entityId): Product&Stub
