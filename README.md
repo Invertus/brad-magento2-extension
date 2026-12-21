@@ -79,8 +79,9 @@ again by real-time sync's next run, as after any failure.
 
 When very many products, categories or options are gone at once, the check holds those deletions back and shows an admin
 message: more than 1% of a store view's products and more than 500 (BradSearch's own limit for deletions in 24 hours),
-or more than half of the categories, options or attributes and more than 100. If they really were deleted, run `bin/magento bradsearch:catalog-check:accept`. It shows how many each store
-view holds and asks first; `--yes` or `--no-interaction` skips the question.
+or more than half of the categories, options or attributes and more than 100. If they really were deleted, run
+`bin/magento bradsearch:catalog-check:accept`. It shows how many each store view holds and asks first; `--yes` or
+`--no-interaction` skips the question.
 
 A changed store-wide setting, such as a tax rate, sends the whole store view. A daily currency rate import therefore
 sends every store view whose default currency is not the base currency, all of its products, every night.
