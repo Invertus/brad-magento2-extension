@@ -136,6 +136,14 @@ class Aggregations
 
         // Only intercept for search operations when BradSearch is enabled
         if ($isEnabled && $isSearch) {
+            // The shop's own search answered, so its own filters belong to it.
+            if (!empty($value['bradsearch_fallback'])) {
+                return $proceed($field, $context, $info, $value, $args);
+            }
+            if (isset($value['bradsearch_aggregations'])) {
+                return $value['bradsearch_aggregations'];
+            }
+
             $searchTerm = $this->extractSearchTerm($value, $args, $info);
             $filters = $this->extractFilters($value, $args, $info);
 

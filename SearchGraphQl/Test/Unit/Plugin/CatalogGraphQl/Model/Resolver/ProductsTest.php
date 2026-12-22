@@ -6,8 +6,14 @@ declare(strict_types=1);
 
 namespace BradSearch\SearchGraphQl\Test\Unit\Plugin\CatalogGraphQl\Model\Resolver;
 
+use BradSearch\SearchGraphQl\Model\MockData\AggregationsProvider;
 use BradSearch\SearchGraphQl\Model\MockData\ProductsProvider;
 use BradSearch\SearchGraphQl\Model\SearchTermFilter;
+use BradSearch\SearchGraphQl\Model\SidebarFilters;
+use Magento\Eav\Model\Config as EavConfig;
+use Magento\Eav\Model\Entity\Attribute\AbstractAttribute;
+use Magento\Eav\Model\Entity\Attribute\Source\AbstractSource;
+use Magento\Framework\GraphQl\Exception\GraphQlInputException;
 use BradSearch\SearchGraphQl\Plugin\CatalogGraphQl\Model\Resolver\Products;
 use GraphQL\Language\AST\NameNode;
 use GraphQL\Language\AST\OperationDefinitionNode;
@@ -26,6 +32,8 @@ class ProductsTest extends TestCase
     private ScopeConfigInterface&MockObject $scopeConfigMock;
     private StoreManagerInterface&MockObject $storeManagerMock;
     private ProductsProvider&MockObject $productsProviderMock;
+    /** @var AggregationsProvider&\PHPUnit\Framework\MockObject\MockObject */
+    private $aggregationsProviderMock;
     private LoggerInterface&MockObject $loggerMock;
     private Field&MockObject $fieldMock;
     private ResolveInfo&MockObject $resolveInfoMock;
@@ -281,6 +289,47 @@ class ProductsTest extends TestCase
         $this->assertSame($fallback, $result);
     }
 
+    public function testFilterSearchCarriesTheFacetsSoNoStubIsLeftWithoutThem(): void
+    {
+        $facets = ['brand' => ['attribute_code' => 'brand']];
+        $this->scopeConfigMock->method('getValue')->willReturn(true);
+        $this->setOperationName('getProductFiltersBySearch');
+        $this->aggregationsProviderMock->method('getAggregations')->with('drill', [])->willReturn($facets);
+
+        $result = $this->subject->aroundResolve(
+            new \stdClass(),
+            fn () => $this->fail('Proceed should not be called'),
+            $this->fieldMock,
+            null,
+            $this->resolveInfoMock,
+            null,
+            ['search' => 'drill']
+        );
+
+        $this->assertSame($facets, $result['bradsearch_aggregations']);
+    }
+
+    public function testFilterSearchFallsBackToTheShopsOwnSearchWhenTheApiFails(): void
+    {
+        $native = ['total_count' => 7, 'layer_type' => 'search'];
+        $this->scopeConfigMock->method('getValue')->willReturn(true);
+        $this->setOperationName('getProductFiltersBySearch');
+        $this->aggregationsProviderMock->method('getAggregations')->willThrowException(new \Exception('down'));
+        $this->loggerMock->expects($this->once())->method('error');
+
+        $result = $this->subject->aroundResolve(
+            new \stdClass(),
+            fn () => $native,
+            $this->fieldMock,
+            null,
+            $this->resolveInfoMock,
+            null,
+            ['search' => 'drill']
+        );
+
+        $this->assertSame($native + ['bradsearch_fallback' => true], $result);
+    }
+
     public function testApiFailureLogsOneLineWithoutTraceAndFallsBack(): void
     {
         $args = ['search' => 'Karcher 8/1'];
@@ -315,7 +364,7 @@ class ProductsTest extends TestCase
             $args
         );
 
-        $this->assertSame($fallback, $result);
+        $this->assertSame($fallback + ['bradsearch_fallback' => true], $result);
     }
 
     protected function setUp(): void
@@ -324,6 +373,7 @@ class ProductsTest extends TestCase
         $this->storeManagerMock = $this->createMock(StoreManagerInterface::class);
         $this->productsProviderMock = $this->createMock(ProductsProvider::class);
         $this->loggerMock = $this->createMock(LoggerInterface::class);
+        $this->aggregationsProviderMock = $this->createMock(AggregationsProvider::class);
         $this->fieldMock = $this->createMock(Field::class);
         $this->resolveInfoMock = $this->createMock(ResolveInfo::class);
 
@@ -337,8 +387,140 @@ class ProductsTest extends TestCase
             $this->storeManagerMock,
             $this->productsProviderMock,
             $this->loggerMock,
-            new SearchTermFilter()
+            new SearchTermFilter(),
+            $this->aggregationsProviderMock,
+            new SidebarFilters($this->eavWithBrandOptions())
         );
+    }
+
+    /**
+     * "brand" is a select attribute with one option, id 41 labelled Bosch; anything else is free text
+     */
+    private function eavWithBrandOptions(): EavConfig
+    {
+        $source = $this->createMock(AbstractSource::class);
+        $source->method('getAllOptions')->willReturn([['value' => '41', 'label' => 'Bosch']]);
+
+        $eav = $this->createMock(EavConfig::class);
+        $eav->method('getAttribute')->willReturnCallback(function ($type, $code) use ($source) {
+            $attribute = $this->createMock(AbstractAttribute::class);
+            $attribute->method('usesSource')->willReturn($code === 'brand');
+            $attribute->method('getSource')->willReturn($source);
+
+            return $attribute;
+        });
+
+        return $eav;
+    }
+
+    public function testShopSearchDoesNotGetAFilterValueOnlyBradSearchKnows(): void
+    {
+        $this->scopeConfigMock->method('getValue')->willReturn(true);
+        $this->setOperationName('ProductSearch');
+        $this->productsProviderMock->method('getSearchResults')->willThrowException(new \Exception('down'));
+        $seen = null;
+
+        $this->subject->aroundResolve(
+            new \stdClass(),
+            function (...$call) use (&$seen) {
+                $seen = $call[4];
+
+                return ['items' => []];
+            },
+            $this->fieldMock,
+            null,
+            $this->resolveInfoMock,
+            null,
+            ['search' => 'drill', 'filter' => ['brand' => ['eq' => 'Bosch'], 'price' => ['from' => '10']]]
+        );
+
+        $this->assertSame(['search' => 'drill', 'filter' => ['price' => ['from' => '10']]], $seen);
+    }
+
+    public function testBradSearchDoesNotGetAShopOptionId(): void
+    {
+        $this->scopeConfigMock->method('getValue')->willReturn(true);
+        $this->setOperationName('ProductSearch');
+        $this->productsProviderMock
+            ->expects($this->once())
+            ->method('getSearchResults')
+            ->with('drill', 18, 1, ['brand' => ['in' => ['Makita']]], [])
+            ->willReturn(['items' => []]);
+
+        $this->subject->aroundResolve(
+            new \stdClass(),
+            fn () => $this->fail('Proceed should not be called'),
+            $this->fieldMock,
+            null,
+            $this->resolveInfoMock,
+            null,
+            ['search' => 'drill', 'filter' => ['brand' => ['in' => ['41', 'Makita']]]]
+        );
+    }
+
+    /**
+     * @dataProvider pageProvider
+     */
+    public function testAPageTheShopSearchDoesNotHaveShowsItsLastPage(int $totalPages): void
+    {
+        $this->scopeConfigMock->method('getValue')->willReturn(true);
+        $this->setOperationName('ProductSearch');
+        $this->productsProviderMock->method('getSearchResults')->willThrowException(new \Exception('down'));
+
+        $result = $this->subject->aroundResolve(
+            new \stdClass(),
+            function (...$call) use ($totalPages) {
+                $page = $call[4]['currentPage'];
+                if ($page > $totalPages) {
+                    throw new GraphQlInputException(__('currentPage value %1 is too big.', [$page]));
+                }
+
+                return ['page_info' => ['current_page' => $page, 'total_pages' => $totalPages]];
+            },
+            $this->fieldMock,
+            null,
+            $this->resolveInfoMock,
+            null,
+            ['search' => 'drill', 'currentPage' => 9]
+        );
+
+        $this->assertSame($totalPages, $result['page_info']['current_page']);
+    }
+
+    public static function pageProvider(): array
+    {
+        return ['one page' => [1], 'three pages' => [3]];
+    }
+
+    /**
+     * ElasticSuite does not throw past the last page: it returns no items and the right total
+     *
+     * @dataProvider pageProvider
+     */
+    public function testAnEmptyPagePastTheEndShowsTheLastPage(int $totalPages): void
+    {
+        $this->scopeConfigMock->method('getValue')->willReturn(true);
+        $this->setOperationName('ProductSearch');
+        $this->productsProviderMock->method('getSearchResults')->willThrowException(new \Exception('down'));
+
+        $result = $this->subject->aroundResolve(
+            new \stdClass(),
+            function (...$call) use ($totalPages) {
+                $page = $call[4]['currentPage'];
+
+                return [
+                    'items' => $page <= $totalPages ? [['id' => $page]] : [],
+                    'page_info' => ['current_page' => $page, 'total_pages' => $totalPages],
+                ];
+            },
+            $this->fieldMock,
+            null,
+            $this->resolveInfoMock,
+            null,
+            ['search' => 'drill', 'currentPage' => 9]
+        );
+
+        $this->assertSame([['id' => $totalPages]], $result['items']);
     }
 
     private function setOperationName(string $name): void

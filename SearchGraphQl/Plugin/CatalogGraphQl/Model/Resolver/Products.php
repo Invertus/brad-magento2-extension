@@ -6,10 +6,13 @@ declare(strict_types=1);
 
 namespace BradSearch\SearchGraphQl\Plugin\CatalogGraphQl\Model\Resolver;
 
+use BradSearch\SearchGraphQl\Model\MockData\AggregationsProvider;
 use BradSearch\SearchGraphQl\Model\MockData\ProductsProvider;
 use BradSearch\SearchGraphQl\Model\SearchTermFilter;
+use BradSearch\SearchGraphQl\Model\SidebarFilters;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\GraphQl\Config\Element\Field;
+use Magento\Framework\GraphQl\Exception\GraphQlInputException;
 use Magento\Framework\GraphQl\Schema\Type\ResolveInfo;
 use Magento\Store\Model\ScopeInterface;
 use Magento\Store\Model\StoreManagerInterface;
@@ -58,24 +61,40 @@ class Products
     private SearchTermFilter $searchTermFilter;
 
     /**
+     * @var AggregationsProvider
+     */
+    private AggregationsProvider $aggregationsProvider;
+
+    /**
+     * @var SidebarFilters
+     */
+    private SidebarFilters $sidebarFilters;
+
+    /**
      * @param ScopeConfigInterface $scopeConfig
      * @param StoreManagerInterface $storeManager
      * @param ProductsProvider $productsProvider
      * @param LoggerInterface $logger
      * @param SearchTermFilter $searchTermFilter
+     * @param AggregationsProvider $aggregationsProvider
+     * @param SidebarFilters $sidebarFilters
      */
     public function __construct(
         ScopeConfigInterface $scopeConfig,
         StoreManagerInterface $storeManager,
         ProductsProvider $productsProvider,
         LoggerInterface $logger,
-        SearchTermFilter $searchTermFilter
+        SearchTermFilter $searchTermFilter,
+        AggregationsProvider $aggregationsProvider,
+        SidebarFilters $sidebarFilters
     ) {
         $this->scopeConfig = $scopeConfig;
         $this->storeManager = $storeManager;
         $this->productsProvider = $productsProvider;
         $this->logger = $logger;
         $this->searchTermFilter = $searchTermFilter;
+        $this->aggregationsProvider = $aggregationsProvider;
+        $this->sidebarFilters = $sidebarFilters;
     }
 
     /**
@@ -132,14 +151,24 @@ class Products
             return $proceed($field, $context, $info, $value, $args);
         }
 
-        // For filter/aggregation queries, return minimal result to bypass ElasticSuite.
-        // The Aggregations child resolver will handle fetching facets from BradSearch.
+        // For filter/aggregation queries, return minimal result to bypass ElasticSuite. The facets are
+        // fetched here: the Aggregations child resolver cannot fall back to the shop's own filters
+        // from a minimal result.
         if ($this->isFilterSearchOperation($info)) {
             $this->logger->info('Intercepting filter search with minimal result', [
                 'search_term' => $searchTerm,
             ]);
 
+            $filters = $this->sidebarFilters->forBradSearch($args['filter'] ?? []);
+
+            try {
+                $aggregations = $this->aggregationsProvider->getAggregations($searchTerm, $filters);
+            } catch (\Throwable $e) {
+                return $this->fallBack($e, $searchTerm, $proceed, $field, $context, $info, $value, $args);
+            }
+
             return [
+                'bradsearch_aggregations' => $aggregations,
                 'total_count' => 0,
                 'items' => [],
                 'page_info' => [
@@ -150,14 +179,14 @@ class Products
                 'search_result' => null,
                 'layer_type' => 'search',
                 'search_term' => $searchTerm,
-                'filters' => $args['filter'] ?? [],
+                'filters' => $filters,
             ];
         }
 
         // Get search parameters for full product search
         $pageSize = (int)($args['pageSize'] ?? 18);
         $currentPage = (int)($args['currentPage'] ?? 1);
-        $filters = $args['filter'] ?? [];
+        $filters = $this->sidebarFilters->forBradSearch($args['filter'] ?? []);
         $sort = $args['sort'] ?? [];
 
         $this->logger->info('Intercepting search with BradSearch', [
@@ -177,14 +206,64 @@ class Products
 
             return $result;
         } catch (\Throwable $e) {
-            $this->logger->error('BradSearch API failed, falling back to default search', [
-                'error' => $e->getMessage(),
-                'search_term' => $searchTerm,
-            ]);
-
             // Fallback to default Magento/ElasticSuite search
-            return $proceed($field, $context, $info, $value, $args);
+            return $this->fallBack($e, $searchTerm, $proceed, $field, $context, $info, $value, $args);
         }
+    }
+
+    /**
+     * Log why BradSearch did not answer and run the shop's own search, marked so its filters are its own
+     * too. The shopper may hold a BradSearch filter value or a page number the shop does not have.
+     *
+     * @param \Throwable $e
+     * @param string $searchTerm
+     * @param callable $proceed
+     * @param Field $field
+     * @param mixed $context
+     * @param ResolveInfo $info
+     * @param array|null $value
+     * @param array $args
+     * @return array
+     */
+    private function fallBack(
+        \Throwable $e,
+        string $searchTerm,
+        callable $proceed,
+        Field $field,
+        $context,
+        ResolveInfo $info,
+        ?array $value,
+        array $args
+    ): array {
+        $this->logger->error('BradSearch API failed, falling back to default search', [
+            'error' => $e->getMessage(),
+            'search_term' => $searchTerm,
+        ]);
+
+        if (isset($args['filter'])) {
+            $args['filter'] = $this->sidebarFilters->forShopSearch($args['filter']);
+        }
+
+        $page = (int)($args['currentPage'] ?? 1);
+        try {
+            $result = $proceed($field, $context, $info, $value, $args);
+        } catch (GraphQlInputException $pageError) {
+            if ($page <= 1) {
+                throw $pageError;
+            }
+            $args['currentPage'] = 1;
+            $result = $proceed($field, $context, $info, $value, $args);
+        }
+
+        // Past the end of the shop's results: show its last page. Magento throws, ElasticSuite returns no items.
+        $lastPage = (int)($result['page_info']['total_pages'] ?? 0);
+        if ($lastPage > 0 && $page > $lastPage && (int)$args['currentPage'] !== $lastPage) {
+            $args['currentPage'] = $lastPage;
+            $result = $proceed($field, $context, $info, $value, $args);
+        }
+        $result['bradsearch_fallback'] = true;
+
+        return $result;
     }
 
     /**

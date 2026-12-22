@@ -15,6 +15,7 @@ use BradSearch\SearchGraphQl\Model\Price\CalculatedPriceMapper;
 use BradSearch\SearchGraphQl\Model\Resolver\BradProducts;
 use BradSearch\SearchGraphQl\Model\Sync\FetchRecorder;
 use Magento\Catalog\Model\Product;
+use Magento\Catalog\Model\Product\Visibility;
 use Magento\Catalog\Model\ResourceModel\Product\Collection;
 use Magento\Catalog\Model\ResourceModel\Product\CollectionFactory;
 use Magento\Framework\DB\Adapter\AdapterInterface;
@@ -258,6 +259,26 @@ class BradProductsResolveTest extends TestCase
         $this->resolve();
     }
 
+    public function testExportsOnlyProductsTheShopShowsInSearch(): void
+    {
+        $filters = [];
+        $this->collection->method('addAttributeToFilter')->willReturnCallback(
+            function (string $attribute, $condition) use (&$filters): Collection {
+                $filters[$attribute] = $condition;
+
+                return $this->collection;
+            }
+        );
+        $this->collectionYields([]);
+
+        $this->resolve();
+
+        $this->assertSame(
+            ['in' => [Visibility::VISIBILITY_IN_SEARCH, Visibility::VISIBILITY_BOTH]],
+            $filters['visibility']
+        );
+    }
+
     public function testOrdersThePageByEntityIdAscending(): void
     {
         $this->collection
@@ -321,7 +342,30 @@ class BradProductsResolveTest extends TestCase
         $this->assertCount(1, $result['items']);
         $this->assertSame(11, $result['items'][0]['entity_id']);
         $this->assertSame(1, $result['skipped_count']);
+        $this->assertSame([12], $result['skipped_ids'], 'the sync keeps a product it was told could not be built');
         $this->assertSame(2, $result['total_count'], 'the skipped product is still part of the total');
+    }
+
+    public function testAnAskedForProductTheShopNoLongerShowsIsNotNamedAsFailed(): void
+    {
+        // 13 is disabled, hidden or deleted, so the collection does not return it. Naming it would keep
+        // it in search for ever.
+        $bad = $this->product(12);
+        $this->priceCalculator->method('calculate')->willReturnCallback(
+            function (Product $product) use ($bad) {
+                if ($product === $bad) {
+                    throw new RuntimeException('no price for you');
+                }
+                return null;
+            }
+        );
+        $this->collectionYields([$this->product(11), $bad]);
+
+        $result = $this->resolve(
+            ['pageSize' => 300, 'currentPage' => 0, 'filter' => ['entity_id' => ['in' => ['11', '12', '13']]]]
+        );
+
+        $this->assertSame([12], $result['skipped_ids']);
     }
 
     public function testACleanPageReportsNothingSkipped(): void
@@ -334,6 +378,7 @@ class BradProductsResolveTest extends TestCase
 
         $this->assertCount(2, $result['items']);
         $this->assertSame(0, $result['skipped_count']);
+        $this->assertSame([], $result['skipped_ids']);
         $this->assertNull($result['items'][0]['calculated_price']);
     }
 
