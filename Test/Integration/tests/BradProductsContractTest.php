@@ -27,8 +27,8 @@ class BradProductsContractTest extends IntegrationTestCase
 {
     /**
      * brad-app's products query, copied: it must equal brad-search-php-sdk's
-     * MagentoProductQuery::getDefaultQuery() with `skipped_count` added after `total_count` by brad-app's
-     * MagentoApi::withSkippedCount(). The SDK's tests/Magento/MagentoContractFixtureTest.php fails when
+     * MagentoProductQuery::getDefaultQuery() with `skipped_count` and `skipped_ids` added after `total_count`
+     * by the caller. The SDK's tests/Magento/MagentoContractFixtureTest.php fails when
      * getDefaultQuery() and the fixture disagree, so a query change arrives here as a fixture change
      * (the contract-fixtures diff); copy the new query from the SDK then.
      */
@@ -37,6 +37,7 @@ query GetProducts($filter: BradProductFilterInput, $pageSize: Int, $currentPage:
     bradProducts(filter: $filter, pageSize: $pageSize, currentPage: $currentPage) {
         total_count
         skipped_count
+        skipped_ids
         page_info {
             current_page
             page_size

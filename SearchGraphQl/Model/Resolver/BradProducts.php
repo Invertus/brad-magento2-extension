@@ -149,8 +149,11 @@ class BradProducts implements ResolverInterface
         // Filter out disabled products
         $collection->addAttributeToFilter('status', Status::STATUS_ENABLED);
 
-        // Filter out "Not Visible Individually" products
-        $collection->addAttributeToFilter('visibility', ['neq' => Visibility::VISIBILITY_NOT_VISIBLE]);
+        // Only products the shop shows in search ("Search" and "Catalog, Search")
+        $collection->addAttributeToFilter(
+            'visibility',
+            ['in' => [Visibility::VISIBILITY_IN_SEARCH, Visibility::VISIBILITY_BOTH]]
+        );
 
         // Apply filters
         $namedIds = null;
@@ -181,7 +184,7 @@ class BradProducts implements ResolverInterface
         }
 
         $items = [];
-        $skipped = 0;
+        $skippedIds = [];
         $fetchedIds = [];
         $products = [];
         foreach ($collection as $product) {
@@ -218,8 +221,9 @@ class BradProducts implements ResolverInterface
             } catch (Throwable $e) {
                 // One product that cannot be priced must not void the other 299 on the page. The
                 // sync reads skipped_count, so the product is accounted for rather than read as a
-                // hole in the enumeration.
-                $skipped++;
+                // hole in the enumeration, and skipped_ids, so it stays in search instead of being
+                // deleted as one that left the shop.
+                $skippedIds[] = (int)$entityId;
                 $this->fetchRecorder->recordFailure($storeId, (int)$entityId);
                 $this->logger->error('bradProducts: product left out of the page because it could not be built', [
                     'entity_id' => $entityId,
@@ -253,7 +257,8 @@ class BradProducts implements ResolverInterface
         return [
             'total_count' => $totalCount,
             'items' => $items,
-            'skipped_count' => $skipped,
+            'skipped_count' => count($skippedIds),
+            'skipped_ids' => $skippedIds,
             'page_info' => [
                 'page_size' => $pageSize,
                 'current_page' => $currentPage,

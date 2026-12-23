@@ -12,8 +12,13 @@ use BradSearch\SearchGraphQl\Model\PopularityExtractor;
 use Magento\Catalog\Api\Data\ProductInterface;
 use Magento\Catalog\Api\Data\ProductSearchResultsInterface;
 use Magento\Catalog\Api\ProductRepositoryInterface;
+use Magento\Catalog\Model\Product\Attribute\Source\Status;
+use Magento\Catalog\Model\Product\Visibility;
+use Magento\Catalog\Model\ResourceModel\Product\Website as ProductWebsite;
 use Magento\Framework\Api\SearchCriteria;
 use Magento\Framework\Api\SearchCriteriaBuilder;
+use Magento\Store\Api\Data\StoreInterface;
+use Magento\Store\Model\StoreManagerInterface;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
@@ -24,6 +29,9 @@ class ResponseMapperTest extends TestCase
     private ProductRepositoryInterface&MockObject $productRepositoryMock;
     private SearchCriteriaBuilder&MockObject $searchCriteriaBuilderMock;
     private LoggerInterface&MockObject $loggerMock;
+    private array $filters = [];
+    /** Website ids by product id, null when the lookup fails; a product not listed is on this website */
+    private ?array $websites = [];
 
     /**
      * Test mapping valid API response to GraphQL format
@@ -49,6 +57,8 @@ class ResponseMapperTest extends TestCase
 
         $result = $this->subject->map($apiResponse, $pageSize, $currentPage);
 
+        $this->assertContains(['entity_id', ['100', '200'], 'in'], $this->filters);
+
         // Verify result structure
         $this->assertArrayHasKey('total_count', $result);
         $this->assertArrayHasKey('items', $result);
@@ -64,6 +74,68 @@ class ResponseMapperTest extends TestCase
         $this->assertSame(3, $result['page_info']['total_pages']); // ceil(50/20)
         $this->assertSame(2, $result['page_info']['current_page']);
         $this->assertSame(20, $result['page_info']['page_size']);
+    }
+
+    /**
+     * The index follows the shop with a delay, so a product disabled since then must not be shown
+     */
+    public function testMapLoadsOnlyEnabledProducts(): void
+    {
+        $this->setupProductRepositoryMock([100], []);
+
+        $this->subject->map(['documents' => [['id' => '100']], 'total' => 1], 18, 1);
+
+        $this->assertContains(['status', Status::STATUS_ENABLED, 'eq'], $this->filters);
+    }
+
+    /**
+     * The same delay: a product hidden from search or taken off this website since then must not be shown
+     */
+    public function testMapLoadsOnlyProductsShownInSearch(): void
+    {
+        $this->setupProductRepositoryMock([100], []);
+
+        $this->subject->map(['documents' => [['id' => '100']], 'total' => 1], 18, 1);
+
+        $this->assertContains(
+            ['visibility', [Visibility::VISIBILITY_IN_SEARCH, Visibility::VISIBILITY_BOTH], 'in'],
+            $this->filters
+        );
+        // Magento's GraphQL area does not know this filter; asking for it fails the whole load
+        $this->assertNotContains('website_id', array_column($this->filters, 0));
+    }
+
+    /**
+     * Nor one taken off this website since the last sync
+     */
+    public function testMapShowsOnlyProductsOnThisWebsite(): void
+    {
+        $this->websites = [100 => ['1', '2'], 200 => ['1'], 300 => []];
+        $this->setupProductRepositoryMock([100, 200, 300], [
+            $this->createProductMock(100, 'simple', 'SKU-1', 'Product 1', 'product-1'),
+            $this->createProductMock(200, 'simple', 'SKU-2', 'Product 2', 'product-2'),
+            $this->createProductMock(300, 'simple', 'SKU-3', 'Product 3', 'product-3'),
+        ]);
+
+        $result = $this->subject->map(['documents' => [['id' => '100'], ['id' => '200'], ['id' => '300']]], 18, 1);
+
+        $this->assertSame([100], array_column($result['items'], 'entity_id'));
+    }
+
+    /**
+     * The website check is an extra: without it the results are still better than none
+     */
+    public function testAFailedWebsiteCheckKeepsTheResults(): void
+    {
+        $this->websites = null;
+        $this->setupProductRepositoryMock([100], [
+            $this->createProductMock(100, 'simple', 'SKU-1', 'Product 1', 'product-1'),
+        ]);
+        $this->loggerMock->expects($this->once())->method('error');
+
+        $result = $this->subject->map(['documents' => [['id' => '100']], 'total' => 1], 18, 1);
+
+        $this->assertSame([100], array_column($result['items'], 'entity_id'));
     }
 
     /**
@@ -137,6 +209,20 @@ class ResponseMapperTest extends TestCase
         $this->assertSame(300, $result['items'][0]['entity_id']);
         $this->assertSame(100, $result['items'][1]['entity_id']);
         $this->assertSame(200, $result['items'][2]['entity_id']);
+    }
+
+    /**
+     * An empty page would read as "nothing found"; the plugin turns the error into the shop's own search
+     */
+    public function testAFailedProductLoadIsNotAnEmptyPage(): void
+    {
+        $this->searchCriteriaBuilderMock->method('addFilter')->willReturnSelf();
+        $this->searchCriteriaBuilderMock->method('create')->willReturn($this->createMock(SearchCriteria::class));
+        $this->productRepositoryMock->method('getList')->willThrowException(new \RuntimeException('broken product'));
+
+        $this->expectExceptionMessage('broken product');
+
+        $this->subject->map(['documents' => [['id' => '100']], 'total' => 1], 18, 1);
     }
 
     /**
@@ -404,10 +490,12 @@ class ResponseMapperTest extends TestCase
         $searchResultsMock->method('getItems')->willReturn($productsById);
 
         $this->searchCriteriaBuilderMock
-            ->expects($this->once())
             ->method('addFilter')
-            ->with('entity_id', $expectedIds, 'in')
-            ->willReturnSelf();
+            ->willReturnCallback(function (string $field, $value, string $condition = 'eq') {
+                $this->filters[] = [$field, $value, $condition];
+
+                return $this->searchCriteriaBuilderMock;
+            });
 
         $this->searchCriteriaBuilderMock
             ->expects($this->once())
@@ -421,17 +509,40 @@ class ResponseMapperTest extends TestCase
             ->willReturn($searchResultsMock);
     }
 
+    private function websiteResource(): ProductWebsite
+    {
+        $resource = $this->createMock(ProductWebsite::class);
+        $resource->method('getWebsites')->willReturnCallback(function (array $ids): array {
+            if ($this->websites === null) {
+                throw new \RuntimeException('no such table');
+            }
+            $onThisOne = array_fill_keys($ids, ['2']);
+
+            // Magento leaves out a product that is on no website
+            return array_filter(array_replace($onThisOne, $this->websites));
+        });
+
+        return $resource;
+    }
+
     protected function setUp(): void
     {
         $this->productRepositoryMock = $this->createMock(ProductRepositoryInterface::class);
         $this->searchCriteriaBuilderMock = $this->createMock(SearchCriteriaBuilder::class);
         $this->loggerMock = $this->createMock(LoggerInterface::class);
 
+        $store = $this->createMock(StoreInterface::class);
+        $store->method('getWebsiteId')->willReturn(2);
+        $storeManager = $this->createMock(StoreManagerInterface::class);
+        $storeManager->method('getStore')->willReturn($store);
+
         $this->subject = new ResponseMapper(
             $this->productRepositoryMock,
             $this->searchCriteriaBuilderMock,
             $this->loggerMock,
-            new PopularityExtractor()
+            new PopularityExtractor(),
+            $storeManager,
+            $this->websiteResource()
         );
     }
 }

@@ -8,9 +8,13 @@ namespace BradSearch\SearchGraphQl\Model\Api;
 
 use BradSearch\SearchGraphQl\Model\PopularityExtractor;
 use Magento\Catalog\Api\ProductRepositoryInterface;
+use Magento\Catalog\Model\Product\Attribute\Source\Status;
+use Magento\Catalog\Model\Product\Visibility;
+use Magento\Catalog\Model\ResourceModel\Product\Website as ProductWebsite;
 use Magento\CatalogGraphQl\Model\Resolver\Products\SearchResult;
 use Magento\Framework\Api\SearchCriteriaBuilder;
 use Magento\Framework\Exception\NoSuchEntityException;
+use Magento\Store\Model\StoreManagerInterface;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -46,21 +50,37 @@ class ResponseMapper
     private PopularityExtractor $popularityExtractor;
 
     /**
+     * @var StoreManagerInterface
+     */
+    private StoreManagerInterface $storeManager;
+
+    /**
+     * @var ProductWebsite
+     */
+    private ProductWebsite $productWebsite;
+
+    /**
      * @param ProductRepositoryInterface $productRepository
      * @param SearchCriteriaBuilder $searchCriteriaBuilder
      * @param LoggerInterface $logger
      * @param PopularityExtractor $popularityExtractor
+     * @param StoreManagerInterface $storeManager
+     * @param ProductWebsite $productWebsite
      */
     public function __construct(
         ProductRepositoryInterface $productRepository,
         SearchCriteriaBuilder $searchCriteriaBuilder,
         LoggerInterface $logger,
-        PopularityExtractor $popularityExtractor
+        PopularityExtractor $popularityExtractor,
+        StoreManagerInterface $storeManager,
+        ProductWebsite $productWebsite
     ) {
         $this->productRepository = $productRepository;
         $this->searchCriteriaBuilder = $searchCriteriaBuilder;
         $this->logger = $logger;
         $this->popularityExtractor = $popularityExtractor;
+        $this->storeManager = $storeManager;
+        $this->productWebsite = $productWebsite;
     }
 
     /**
@@ -190,8 +210,12 @@ class ResponseMapper
         $this->logger->debug('Loading products from Magento', ['ids' => $productIds]);
 
         try {
+            // The index follows the shop with a delay; a product disabled, hidden from search or taken off
+            // this website since then is not shown.
             $searchCriteria = $this->searchCriteriaBuilder
                 ->addFilter('entity_id', $productIds, 'in')
+                ->addFilter('status', Status::STATUS_ENABLED)
+                ->addFilter('visibility', [Visibility::VISIBILITY_IN_SEARCH, Visibility::VISIBILITY_BOTH], 'in')
                 ->create();
 
             $searchResults = $this->productRepository->getList($searchCriteria);
@@ -203,11 +227,39 @@ class ResponseMapper
 
             $this->logger->debug('Loaded products', ['count' => count($products)]);
 
-            return $products;
+            return $this->onThisWebsite($products);
         } catch (\Exception $e) {
             $this->logger->error('Failed to load products', ['error' => $e->getMessage()]);
+            // An empty page would read as "nothing found"; the caller falls back to the shop's own search.
+            throw $e;
+        }
+    }
+
+    /**
+     * Drop the products taken off this website. Looked up after the load because the repository's
+     * website_id filter does not exist for GraphQL requests.
+     *
+     * @param array $products Indexed by product ID
+     * @return array
+     */
+    private function onThisWebsite(array $products): array
+    {
+        if (empty($products)) {
             return [];
         }
+
+        try {
+            $websiteId = (int)$this->storeManager->getStore()->getWebsiteId();
+            $websites = $this->productWebsite->getWebsites(array_keys($products));
+        } catch (\Throwable $e) {
+            $this->logger->error('Could not check the products\' website', ['error' => $e->getMessage()]);
+
+            return $products;
+        }
+
+        return array_filter($products, static function ($productId) use ($websites, $websiteId): bool {
+            return in_array($websiteId, $websites[$productId] ?? []);
+        }, ARRAY_FILTER_USE_KEY);
     }
 
     /**

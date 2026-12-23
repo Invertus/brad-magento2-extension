@@ -125,6 +125,12 @@
     </type>
 
     <!-- API Key Validator for private endpoint authentication -->
+    <type name="BradSearch\SearchGraphQl\Model\Api\CircuitBreaker">
+        <arguments>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\DebugLogger</argument>
+        </arguments>
+    </type>
+
     <type name="BradSearch\SearchGraphQl\Model\Api\Auth\ApiKeyValidator">
         <arguments>
             <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\DebugLogger</argument>

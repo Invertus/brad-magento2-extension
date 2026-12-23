@@ -6,7 +6,9 @@ declare(strict_types=1);
 
 namespace BradSearch\SearchGraphQl\Test\Unit\Model\Api;
 
+use BradSearch\SearchGraphQl\Model\Api\CircuitBreaker;
 use BradSearch\SearchGraphQl\Model\Api\Client;
+use Magento\Framework\App\CacheInterface;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\HTTP\Client\Curl;
 use Magento\Store\Model\Store;
@@ -19,6 +21,8 @@ class ClientTest extends TestCase
 {
     private Client $subject;
     private Curl&MockObject $curlMock;
+    private CircuitBreaker&MockObject $breakerMock;
+    private bool $breakerAllows = true;
     private ScopeConfigInterface&MockObject $scopeConfigMock;
     private StoreManagerInterface&MockObject $storeManagerMock;
     private LoggerInterface&MockObject $loggerMock;
@@ -133,6 +137,115 @@ class ClientTest extends TestCase
         $this->expectExceptionMessage('BradSearch API returned status code: 500');
 
         $this->subject->search('test');
+    }
+
+    /**
+     * A down API is noticed within two seconds; a slow answer still gets its 10 seconds
+     */
+    public function testGivesUpConnectingAfterTwoSeconds(): void
+    {
+        $this->setupConfigMocks('https://api.example.com/search', 'test-token');
+        $options = [];
+        $this->curlMock->method('setOption')->willReturnCallback(function ($name, $value) use (&$options): void {
+            $options[$name] = $value;
+        });
+        $this->curlMock->method('getStatus')->willReturn(200);
+        $this->curlMock->method('getBody')->willReturn('{}');
+
+        $this->subject->search('test');
+
+        // 2 s, not 1: a lost first packet of a connection is sent again after 1 s
+        $this->assertSame(2, $options[CURLOPT_CONNECTTIMEOUT]);
+        $this->assertSame(10, $options[CURLOPT_TIMEOUT]);
+    }
+
+    public function testDoesNotCallTheApiWhileTheBreakerIsOpen(): void
+    {
+        $this->setupConfigMocks('https://api.example.com/search', 'test-token');
+        $this->breakerAllows = false;
+        $this->curlMock->expects($this->never())->method('get');
+
+        $this->expectException(\Exception::class);
+
+        $this->subject->search('test');
+    }
+
+    public function testNoAnswerCountsAsAFailure(): void
+    {
+        $this->setupConfigMocks('https://api.example.com/search', 'test-token');
+        $this->curlMock->method('get')->willThrowException(new \Exception('Operation timed out'));
+        $this->breakerMock->expects($this->once())->method('recordFailure')->with('https://api.example.com/search');
+
+        $this->expectExceptionMessage('Operation timed out');
+
+        $this->subject->search('test');
+    }
+
+    /**
+     * @dataProvider answerProvider
+     */
+    public function testOnlyAServerErrorOrARefusalToServeCountsAsAFailure(int $status, int $failures): void
+    {
+        $this->setupConfigMocks('https://api.example.com/search', 'test-token');
+        $this->curlMock->method('getStatus')->willReturn($status);
+        $this->curlMock->method('getBody')->willReturn('{}');
+        $this->breakerMock->expects($this->exactly($failures))->method('recordFailure');
+        $this->breakerMock->expects($this->exactly(1 - $failures))->method('recordSuccess');
+
+        try {
+            $this->subject->search('test');
+        } catch (\Exception $e) {
+            $this->assertNotSame(200, $status);
+        }
+    }
+
+    public static function answerProvider(): array
+    {
+        return [[200, 0], [400, 0], [403, 0], [429, 1], [500, 1], [503, 1]];
+    }
+
+    /**
+     * Store views and shops call the same URL, each with its own key
+     */
+    public function testOneStoreKeysFailuresDoNotStopAnotherStore(): void
+    {
+        $url = 'https://api.example.com/search';
+        $token = 'key-of-store-a';
+        $this->scopeConfigMock->method('getValue')->willReturnCallback(function (string $path) use ($url, &$token) {
+            return $path === 'bradsearch_search/general/api_key' ? $token : $url;
+        });
+        $cache = [];
+        $cacheMock = $this->createMock(CacheInterface::class);
+        $cacheMock->method('load')->willReturnCallback(function (string $id) use (&$cache) {
+            return $cache[$id] ?? false;
+        });
+        $cacheMock->method('save')->willReturnCallback(function (string $data, string $id) use (&$cache) {
+            $cache[$id] = $data;
+
+            return true;
+        });
+        $subject = new Client(
+            $this->curlMock,
+            $this->scopeConfigMock,
+            $this->storeManagerMock,
+            $this->loggerMock,
+            new CircuitBreaker($cacheMock, $this->loggerMock)
+        );
+        $this->curlMock->method('getStatus')->willReturnCallback(function () use (&$token) {
+            return $token === 'key-of-store-a' ? 500 : 200;
+        });
+        $this->curlMock->method('getBody')->willReturn('{"total": 1}');
+        for ($i = 0; $i < 3; $i++) {
+            try {
+                $subject->search('test');
+            } catch (\Exception $e) {
+                $this->assertStringContainsString('500', $e->getMessage());
+            }
+        }
+
+        $token = 'key-of-store-b';
+
+        $this->assertSame(['total' => 1], $subject->search('test'));
     }
 
     /**
@@ -383,6 +496,8 @@ class ClientTest extends TestCase
     protected function setUp(): void
     {
         $this->curlMock = $this->createMock(Curl::class);
+        $this->breakerMock = $this->createMock(CircuitBreaker::class);
+        $this->breakerMock->method('allows')->willReturnCallback(fn () => $this->breakerAllows);
         $this->scopeConfigMock = $this->createMock(ScopeConfigInterface::class);
         $this->storeManagerMock = $this->createMock(StoreManagerInterface::class);
         $this->loggerMock = $this->createMock(LoggerInterface::class);
@@ -396,7 +511,8 @@ class ClientTest extends TestCase
             $this->curlMock,
             $this->scopeConfigMock,
             $this->storeManagerMock,
-            $this->loggerMock
+            $this->loggerMock,
+            $this->breakerMock
         );
     }
 }

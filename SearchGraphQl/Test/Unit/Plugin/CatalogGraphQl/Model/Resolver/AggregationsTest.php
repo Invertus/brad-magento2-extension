@@ -53,6 +53,43 @@ class AggregationsTest extends TestCase
         $this->assertSame($expected, $result);
     }
 
+    public function testReturnsTheFacetsTheProductsPluginFetched(): void
+    {
+        $facets = ['brand' => ['attribute_code' => 'brand']];
+        $this->scopeConfigMock->method('getValue')->willReturn(true);
+        $this->setOperationName('getProductFiltersBySearch');
+        $this->aggregationsProviderMock->expects($this->never())->method('getAggregations');
+
+        $result = $this->subject->aroundResolve(
+            new \stdClass(),
+            fn () => $this->fail('Proceed should not be called'),
+            $this->fieldMock,
+            null,
+            $this->resolveInfoMock,
+            ['layer_type' => 'search', 'search_term' => 'drill', 'bradsearch_aggregations' => $facets]
+        );
+
+        $this->assertSame($facets, $result);
+    }
+
+    public function testUsesTheShopsOwnFiltersWhenItsOwnSearchAnswered(): void
+    {
+        $this->scopeConfigMock->method('getValue')->willReturn(true);
+        $this->setOperationName('getProductFiltersBySearch');
+        $this->aggregationsProviderMock->expects($this->never())->method('getAggregations');
+
+        $result = $this->subject->aroundResolve(
+            new \stdClass(),
+            fn () => ['native' => true],
+            $this->fieldMock,
+            null,
+            $this->resolveInfoMock,
+            ['layer_type' => 'search', 'bradsearch_fallback' => true]
+        );
+
+        $this->assertSame(['native' => true], $result);
+    }
+
     public function testJunkTermFallsBackWithoutCallingApiOrLogging(): void
     {
         $fallback = ['native' => true];

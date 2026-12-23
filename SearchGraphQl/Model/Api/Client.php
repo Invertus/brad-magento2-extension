@@ -57,21 +57,29 @@ class Client
     private LoggerInterface $logger;
 
     /**
+     * @var CircuitBreaker
+     */
+    private CircuitBreaker $circuitBreaker;
+
+    /**
      * @param Curl $curl
      * @param ScopeConfigInterface $scopeConfig
      * @param StoreManagerInterface $storeManager
      * @param LoggerInterface $logger
+     * @param CircuitBreaker $circuitBreaker
      */
     public function __construct(
         Curl $curl,
         ScopeConfigInterface $scopeConfig,
         StoreManagerInterface $storeManager,
-        LoggerInterface $logger
+        LoggerInterface $logger,
+        CircuitBreaker $circuitBreaker
     ) {
         $this->curl = $curl;
         $this->scopeConfig = $scopeConfig;
         $this->storeManager = $storeManager;
         $this->logger = $logger;
+        $this->circuitBreaker = $circuitBreaker;
     }
 
     /**
@@ -107,9 +115,7 @@ class Client
         ]);
 
         $this->setupCurl();
-        $this->curl->get($url);
-
-        $statusCode = $this->curl->getStatus();
+        $statusCode = $this->get($apiUrl, $token, $url);
         $body = $this->curl->getBody();
 
         $this->logger->debug('API response received', [
@@ -163,9 +169,7 @@ class Client
         ]);
 
         $this->setupCurl();
-        $this->curl->get($url);
-
-        $statusCode = $this->curl->getStatus();
+        $statusCode = $this->get($apiUrl, $token, $url);
         $body = $this->curl->getBody();
 
         $this->logger->debug('Facets API response received', [
@@ -184,6 +188,39 @@ class Client
         }
 
         return $data;
+    }
+
+    /**
+     * Send the request unless the URL keeps failing, and tell the breaker how it went. A slow answer
+     * is a success; a client error is the request's fault, not an outage.
+     *
+     * @param string $apiUrl
+     * @param string $token
+     * @param string $url
+     * @return int HTTP status code
+     * @throws \Exception
+     */
+    private function get(string $apiUrl, string $token, string $url): int
+    {
+        if (!$this->circuitBreaker->allows($apiUrl, $token)) {
+            throw new \Exception('BradSearch API skipped after repeated failures');
+        }
+
+        try {
+            $this->curl->get($url);
+        } catch (\Exception $e) {
+            $this->circuitBreaker->recordFailure($apiUrl, $token);
+            throw $e;
+        }
+
+        $statusCode = (int)$this->curl->getStatus();
+        if ($statusCode >= 500 || $statusCode === 429) {
+            $this->circuitBreaker->recordFailure($apiUrl, $token);
+        } else {
+            $this->circuitBreaker->recordSuccess($apiUrl, $token);
+        }
+
+        return $statusCode;
     }
 
     /**
@@ -368,7 +405,7 @@ class Client
         $this->curl->addHeader('Accept-Language', $locale);
         $this->curl->addHeader('User-Agent', $this->getUserAgent());
         $this->curl->setOption(CURLOPT_TIMEOUT, 10);
-        $this->curl->setOption(CURLOPT_CONNECTTIMEOUT, 5);
+        $this->curl->setOption(CURLOPT_CONNECTTIMEOUT, 2);
     }
 
     /**
