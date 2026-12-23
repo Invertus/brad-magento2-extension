@@ -49,6 +49,15 @@ jobs:
       - name: Use the Mage-OS mirror for Magento packages
         run: composer config repositories.magento composer https://mirror.mage-os.org/
 
+      # Every laminas package version that still runs on PHP 8.1 now has a security
+      # advisory (laminas-filter <=2.42.0, PKSA-xn7j-m1zk-v6f1, 2026-12-11), and the
+      # fixed versions need PHP 8.2+. Composer blocks such packages by default, so 8.1
+      # cannot install at all. These packages exist only on the runner to run our tests;
+      # the module ships no dependencies and does not use laminas.
+      - name: Allow packages with advisories on PHP 8.1
+        if: matrix.php == '8.1'
+        run: composer config audit.block-insecure false
+
       - name: Install composer dependencies
         run: composer install --no-interaction --no-progress --prefer-dist
 
