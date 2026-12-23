@@ -48,6 +48,33 @@ class SyncCronTest extends IntegrationTestCase
     }
 
     /**
+     * BradSearch limits how often a store is told of changes: the products of a push it refuses for that go with the
+     * next run, as after a failure.
+     */
+    public function testAPushRefusedForComingTooOftenIsSentAgainByTheNextRun(): void
+    {
+        $this->resetBradSearch();
+        $this->stubBradSearch([
+            'request' => ['method' => 'POST', 'urlPath' => self::WEBHOOK_PATH],
+            'response' => ['status' => 429, 'headers' => ['Retry-After' => '60'], 'jsonBody' => ['message' => 'Too Many Attempts.']],
+        ]);
+        $this->renameProduct('BRAD-IT-BETA');
+        $this->runSync();
+        $this->assertCount(1, $this->webhookRequests());
+
+        $this->resetBradSearch();
+        $this->stubBradSearch([
+            'request' => ['method' => 'POST', 'urlPath' => self::WEBHOOK_PATH],
+            'response' => ['status' => 200, 'jsonBody' => ['status' => 'ok']],
+        ]);
+        $this->runSync();
+
+        $requests = $this->webhookRequests();
+        $this->assertCount(1, $requests);
+        $this->assertSame(['product_ids' => [$this->productId('BRAD-IT-BETA')]], json_decode($requests[0]['body'], true));
+    }
+
+    /**
      * Change the product's name in the database. Magento's triggers log the row change in the changelog, as
      * they do for a product save. The name keeps its words, so the product stays findable by them.
      */
@@ -79,5 +106,37 @@ class SyncCronTest extends IntegrationTestCase
     private function webhookRequests(): array
     {
         return $this->bradSearchRequests(['method' => 'POST', 'urlPath' => self::WEBHOOK_PATH]);
+    }
+
+    /**
+     * A bundle, grouped or configurable product's price comes from its children
+     */
+    public function testAChildsPriceChangeAlsoSendsItsParent(): void
+    {
+        $child = $this->productId('BRAD-IT-BETA');
+        $parent = $this->productId('BRAD-IT-GAMMA');
+        $this->runCronJob('default', 'bradsearch_sync_changed_products');
+        $this->db()->exec("INSERT INTO catalog_product_relation (parent_id, child_id) VALUES ($parent, $child)");
+        try {
+            // Both have a stored hash, as after any earlier push.
+            exec('cd /var/www/html && bin/magento bradsearch:catalog-check:baseline', $output, $exitCode);
+            $this->assertSame(0, $exitCode);
+            $this->runCronJob('default', 'bradsearch_sync_changed_products');
+            $this->clearBradSearchJournal();
+
+            $this->db()->exec("UPDATE catalog_product_entity_decimal SET value = value + 1
+                WHERE entity_id = $child AND attribute_id = (SELECT attribute_id FROM eav_attribute
+                    WHERE attribute_code = 'price' AND entity_type_id = 4)");
+            $this->runCronJob('default', 'bradsearch_sync_changed_products');
+            $this->runCronJob('default', 'bradsearch_sync_changed_products');
+            $this->runCronJob('default', 'bradsearch_sync_changed_products');
+
+            $pushed = array_map(static function (array $request): array {
+                return json_decode($request['body'], true)['product_ids'];
+            }, $this->bradSearchRequests(['method' => 'POST', 'urlPath' => self::WEBHOOK_PATH]));
+            $this->assertSame([[$child], [$parent]], $pushed);
+        } finally {
+            $this->db()->exec("DELETE FROM catalog_product_relation WHERE parent_id = $parent AND child_id = $child");
+        }
     }
 }

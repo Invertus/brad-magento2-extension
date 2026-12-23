@@ -23,6 +23,11 @@ use Psr\Log\LoggerInterface;
  * does a fetched product whose stock status differs from the status the sync last saw: some writers
  * change it with no changelog row.
  *
+ * A direct database edit leaves no changelog row. Where the nightly catalog check sends, the fetched products and
+ * their children are therefore also compared, once when the request has loaded them and once at its end. One whose
+ * data is not what its stored hash says is forgotten, one that shows a name, a row or a setting the check has not
+ * handled is marked (RelatedDataComparison), and the next check sends both.
+ *
  * A product the request could not build did not reach BradSearch, so its stored hash is forgotten and
  * its next changelog entry sends it again. It is not marked: a product that keeps failing would then
  * be sent on every run.
@@ -32,8 +37,8 @@ class FetchRecorder
     private const SYNC_STATE_TABLE = 'bradsearch_sync_state';
 
     /**
-     * @var array<int, array{0: int, 1: array{0: int, 1: int|null}, 2: int[]|null, 3: int, 4: int|null}> store id,
-     *      cursors, product ids (null for an id range), first id, last id (null: no end)
+     * @var array<int, array{0: int, 1: array{0: int, 1: int|null}, 2: int[]|null, 3: int, 4: int|null, 5: int|null}> store id,
+     *      cursors, product ids (null for an id range), first id, last id (null: no end), last id to compare
      */
     private array $fetches = [];
 
@@ -41,6 +46,11 @@ class FetchRecorder
      * @var array<int, int[]> store id => products the request could not build
      */
     private array $failures = [];
+
+    /**
+     * @var bool Whether the request read a page of the whole catalog
+     */
+    private bool $fullSync = false;
 
     /**
      * @var ResourceConnection
@@ -103,6 +113,32 @@ class FetchRecorder
     private ?bool $snapshot = null;
 
     /**
+     * @var FetchGate
+     */
+    private FetchGate $fetchGate;
+
+    /**
+     * @var CatalogCheckStores
+     */
+    private CatalogCheckStores $catalogCheckStores;
+
+    /**
+     * @var int[]|null
+     */
+    private ?array $checkedStoreIds = null;
+
+    /**
+     * @var RelatedDataComparison
+     */
+    private RelatedDataComparison $relatedData;
+
+    /**
+     * @var array<int, bool> store id => whether the settings this request calculates with differ. Once a request:
+     *      Magento reads them once too, and calculates every product with what it read.
+     */
+    private array $settingsDiffer = [];
+
+    /**
      * @param ResourceConnection $resource
      * @param ChangelogReader $changelogReader
      * @param ResendProducts $resendProducts
@@ -113,6 +149,9 @@ class FetchRecorder
      * @param ChangelogReader $stockChangelogReader Reads cataloginventory_stock_cl
      * @param ProductRelations $productRelations
      * @param StockStatusSnapshot $stockStatusSnapshot
+     * @param FetchGate $fetchGate
+     * @param CatalogCheckStores $catalogCheckStores
+     * @param RelatedDataComparison $relatedData
      */
     public function __construct(
         ResourceConnection $resource,
@@ -124,7 +163,10 @@ class FetchRecorder
         LoggerInterface $logger,
         ChangelogReader $stockChangelogReader,
         ProductRelations $productRelations,
-        StockStatusSnapshot $stockStatusSnapshot
+        StockStatusSnapshot $stockStatusSnapshot,
+        FetchGate $fetchGate,
+        CatalogCheckStores $catalogCheckStores,
+        RelatedDataComparison $relatedData
     ) {
         $this->resource = $resource;
         $this->changelogReader = $changelogReader;
@@ -136,6 +178,9 @@ class FetchRecorder
         $this->stockChangelogReader = $stockChangelogReader;
         $this->productRelations = $productRelations;
         $this->stockStatusSnapshot = $stockStatusSnapshot;
+        $this->fetchGate = $fetchGate;
+        $this->catalogCheckStores = $catalogCheckStores;
+        $this->relatedData = $relatedData;
     }
 
     /**
@@ -192,7 +237,7 @@ class FetchRecorder
             return;
         }
 
-        $this->fetches[] = [$storeId, $cursor, array_values(array_unique(array_map('intval', $productIds))), 0, null];
+        $this->fetches[] = [$storeId, $cursor, array_values(array_unique(array_map('intval', $productIds))), 0, null, null];
     }
 
     /**
@@ -203,15 +248,25 @@ class FetchRecorder
      * @param array{0: int, 1: int|null}|null $cursor From cursor(), read before the products were loaded
      * @param int $fromId
      * @param int|null $toId Null for the last page
+     * @param bool $fullSync False for a request that only asks how many products there are
+     * @param int|null $compareToId Where the page ends all the same when $toId is null: comparing the products up to
+     *        there is enough, and up to the end of the catalog it would be far too many
      * @return void
      */
-    public function recordRange(int $storeId, ?array $cursor, int $fromId, ?int $toId): void
-    {
+    public function recordRange(
+        int $storeId,
+        ?array $cursor,
+        int $fromId,
+        ?int $toId,
+        bool $fullSync = true,
+        ?int $compareToId = null
+    ): void {
+        $this->fullSync = $this->fullSync || $fullSync;
         if ($cursor === null) {
             return;
         }
 
-        $this->fetches[] = [$storeId, $cursor, null, $fromId, $toId];
+        $this->fetches[] = [$storeId, $cursor, null, $fromId, $toId, $toId ?? $compareToId];
     }
 
     /**
@@ -227,6 +282,83 @@ class FetchRecorder
     }
 
     /**
+     * @param int $storeId
+     * @return bool Whether what BradSearch reads of this store view is compared: where the nightly check sends
+     */
+    public function isCompared(int $storeId): bool
+    {
+        if ($this->checkedStoreIds === null) {
+            try {
+                $this->checkedStoreIds = $this->catalogCheckStores->sending();
+            } catch (\Throwable $e) {
+                $this->checkedStoreIds = [];
+                $this->logger->error('BradSearch Catalog check: Could not tell whether to compare what BradSearch reads', [
+                    'store_id' => $storeId,
+                    'error' => $e->getMessage()
+                ]);
+            }
+        }
+
+        return in_array($storeId, $this->checkedStoreIds, true);
+    }
+
+    /**
+     * Called once the products are loaded and before they are built, and again by flush(): the two together see a
+     * change made before or while the products are built.
+     *
+     * @param int $storeId
+     * @param int[]|null $productIds Null for the id range
+     * @param int $fromId
+     * @param int|null $toId
+     * @return void
+     */
+    public function compare(int $storeId, ?array $productIds, int $fromId = 0, ?int $toId = null): void
+    {
+        try {
+            if (!$this->isCompared($storeId)) {
+                return;
+            }
+            $productIds = $productIds ?? $this->idsInRange($fromId, $toId);
+            if (empty($productIds)) {
+                return;
+            }
+            $childIds = array_merge([], ...array_values($this->productRelations->childrenOf($productIds)));
+            $this->changeFilter->forgetIfOther(
+                array_values(array_unique(array_merge($productIds, $childIds))),
+                $storeId
+            );
+            $this->settingsDiffer[$storeId] = $this->settingsDiffer[$storeId]
+                ?? $this->relatedData->settingsDiffer($storeId);
+            $this->relatedData->markIfOther($storeId, $productIds, $childIds, $this->settingsDiffer[$storeId]);
+        } catch (\Throwable $e) {
+            $this->logger->error('BradSearch Catalog check: Could not compare what BradSearch reads', [
+                'store_id' => $storeId,
+                'error' => $e->getMessage()
+            ]);
+        }
+    }
+
+    /**
+     * Products in the range, also the ones a page leaves out because they are disabled
+     *
+     * @param int $fromId
+     * @param int|null $toId
+     * @return int[]
+     */
+    private function idsInRange(int $fromId, ?int $toId): array
+    {
+        $connection = $this->resource->getConnection();
+        $select = $connection->select()
+            ->from($this->resource->getTableName('catalog_product_entity'), ['entity_id'])
+            ->where('entity_id > ?', $fromId);
+        if ($toId !== null) {
+            $select->where('entity_id <= ?', $toId);
+        }
+
+        return array_map('intval', $connection->fetchCol($select));
+    }
+
+    /**
      * Run once the request has read everything it returns
      *
      * @return void
@@ -237,6 +369,7 @@ class FetchRecorder
         $failures = $this->failures;
         $this->fetches = [];
         $this->failures = [];
+        $this->noteReads($fetches);
 
         foreach ($failures as $storeId => $productIds) {
             try {
@@ -253,7 +386,8 @@ class FetchRecorder
             }
         }
 
-        foreach ($fetches as [$storeId, $cursor, $productIds, $fromId, $toId]) {
+        foreach ($fetches as [$storeId, $cursor, $productIds, $fromId, $toId, $compareToId]) {
+            $this->compare($storeId, $productIds, $fromId, $compareToId);
             try {
                 $changed = array_merge(
                     $this->changedAfter($cursor, $productIds, $fromId, $toId),
@@ -280,6 +414,33 @@ class FetchRecorder
                     'error' => $e->getMessage()
                 ]);
             }
+        }
+        $this->settingsDiffer = [];
+    }
+
+    /**
+     * Tell the catalog check's gate what BradSearch read
+     *
+     * @param array<int, array{0: int, 1: array{0: int, 1: int|null}, 2: int[]|null, 3: int, 4: int|null, 5: int|null}> $fetches
+     * @return void
+     */
+    private function noteReads(array $fetches): void
+    {
+        $fullSync = $this->fullSync;
+        $this->fullSync = false;
+        try {
+            if ($fullSync) {
+                $this->fetchGate->noteFullSyncPage(time());
+            }
+            foreach ($fetches as [$storeId, , $productIds]) {
+                if ($productIds !== null) {
+                    $this->fetchGate->noteRead($storeId, $productIds, time());
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->logger->error('BradSearch Catalog check: Could not note what BradSearch read', [
+                'error' => $e->getMessage()
+            ]);
         }
     }
 

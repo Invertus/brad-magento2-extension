@@ -67,6 +67,12 @@
                     <backend_model>Magento\Config\Model\Config\Backend\Encrypted</backend_model>
                     <comment>Authentication token sent with webhook requests to verify the source</comment>
                 </field>
+                <field id="catalog_check" translate="label comment" type="select" sortOrder="30"
+                       showInDefault="1" showInWebsite="1" showInStore="1">
+                    <label>Nightly Catalog Check</label>
+                    <source_model>BradSearch\SearchGraphQl\Model\Config\Source\CatalogCheckMode</source_model>
+                    <comment>Compares the whole catalog with what was last sent to BradSearch. "Report only" lists the differences in var/log/bradsearch_catalog_check.csv. Before "Send changed products" run "bin/magento bradsearch:catalog-check:baseline" and right after it a full sync in BradSearch: without a baseline nothing is sent.</comment>
+                </field>
             </group>
             <group id="private_endpoint" translate="label" type="text" sortOrder="30"
                    showInDefault="1" showInWebsite="1" showInStore="1">

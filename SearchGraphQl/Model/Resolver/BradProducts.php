@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace BradSearch\SearchGraphQl\Model\Resolver;
 
 use BradSearch\SearchGraphQl\Api\PriceCalculatorInterface;
+use BradSearch\SearchGraphQl\Api\PricePreloaderInterface;
 use BradSearch\SearchGraphQl\Model\Api\Auth\ApiKeyValidator;
 use BradSearch\SearchGraphQl\Model\Price\CalculatedPriceMapper;
 use BradSearch\SearchGraphQl\Model\Sync\FetchRecorder;
@@ -181,11 +182,17 @@ class BradProducts implements ResolverInterface
         }
 
         $items = [];
-        $skipped = 0;
+        $skippedIds = [];
         $fetchedIds = [];
         $products = [];
         foreach ($collection as $product) {
             $products[] = $product;
+        }
+
+        if ($syncCursor !== null) {
+            $this->fetchRecorder->compare($storeId, $namedIds ?? array_map(static function ($product): int {
+                return (int)$product->getId();
+            }, $products));
         }
 
         $previousLastId = null;
@@ -209,6 +216,8 @@ class BradProducts implements ResolverInterface
             }
         }
 
+        $this->preloadPrices($products, $storeId);
+
         foreach ($products as $product) {
             $entityId = $product->getId();
             $fetchedIds[] = (int)$entityId;
@@ -219,7 +228,7 @@ class BradProducts implements ResolverInterface
                 // One product that cannot be priced must not void the other 299 on the page. The
                 // sync reads skipped_count, so the product is accounted for rather than read as a
                 // hole in the enumeration.
-                $skipped++;
+                $skippedIds[] = (int)$entityId;
                 $this->fetchRecorder->recordFailure($storeId, (int)$entityId);
                 $this->logger->error('bradProducts: product left out of the page because it could not be built', [
                     'entity_id' => $entityId,
@@ -234,11 +243,19 @@ class BradProducts implements ResolverInterface
             if ($namedIds !== null) {
                 $this->fetchRecorder->record($storeId, $syncCursor, array_merge($namedIds, $fetchedIds));
             } else {
+                $lastId = $rangeHasEnd && count($fetchedIds) === $pageSize ? max($fetchedIds) : null;
+                $compareToId = null;
+                if ($lastId === null && $this->fetchRecorder->isCompared($storeId)) {
+                    // Nothing there: the last page, which stands for every product after it.
+                    $compareToId = $this->idBefore($collection, ($currentPage + 1) * $pageSize);
+                }
                 $this->fetchRecorder->recordRange(
                     $storeId,
                     $syncCursor,
                     $previousLastId ?? 0,
-                    $rangeHasEnd && count($fetchedIds) === $pageSize ? max($fetchedIds) : null
+                    $lastId,
+                    $pageSize > 1,
+                    $compareToId
                 );
             }
         }
@@ -253,7 +270,8 @@ class BradProducts implements ResolverInterface
         return [
             'total_count' => $totalCount,
             'items' => $items,
-            'skipped_count' => $skipped,
+            'skipped_count' => count($skippedIds),
+            'skipped_ids' => $skippedIds,
             'page_info' => [
                 'page_size' => $pageSize,
                 'current_page' => $currentPage,
@@ -278,21 +296,65 @@ class BradProducts implements ResolverInterface
      */
     private function previousPageLastId(Collection $collection, int $offset): int
     {
-        $select = clone $collection->getSelect();
-        $select->reset(Select::COLUMNS)
-            ->reset(Select::LIMIT_COUNT)
-            ->reset(Select::LIMIT_OFFSET)
-            ->columns('e.entity_id')
-            ->limit(1, $offset - 1);
-        $id = $collection->getConnection()->fetchOne($select);
-        if ($id !== false && $id !== null) {
-            return (int)$id;
+        $id = $this->idBefore($collection, $offset);
+        if ($id !== null) {
+            return $id;
         }
 
         // Past the end: this page stands for every id after the collection's last product.
-        $select->reset(Select::ORDER)->reset(Select::LIMIT_OFFSET)->order('e.entity_id DESC')->limit(1);
+        $select = $this->idSelect($collection)->reset(Select::ORDER)->order('e.entity_id DESC')->limit(1);
 
         return (int)$collection->getConnection()->fetchOne($select);
+    }
+
+    /**
+     * @param Collection $collection
+     * @param int $offset
+     * @return int|null The id the collection now has just before $offset, null when it ends earlier
+     */
+    private function idBefore(Collection $collection, int $offset): ?int
+    {
+        $id = $collection->getConnection()->fetchOne($this->idSelect($collection)->limit(1, $offset - 1));
+
+        return $id === false || $id === null ? null : (int)$id;
+    }
+
+    /**
+     * @param Collection $collection
+     * @return Select
+     */
+    private function idSelect(Collection $collection): Select
+    {
+        $select = clone $collection->getSelect();
+
+        return $select->reset(Select::COLUMNS)
+            ->reset(Select::LIMIT_COUNT)
+            ->reset(Select::LIMIT_OFFSET)
+            ->columns('e.entity_id');
+    }
+
+    /**
+     * Preloading only saves queries, so a failure is logged and the products are priced without it.
+     *
+     * @param Product[] $products
+     * @param int $storeId
+     * @return void
+     */
+    private function preloadPrices(array $products, int $storeId): void
+    {
+        if ($products === [] || !$this->priceCalculator instanceof PricePreloaderInterface) {
+            return;
+        }
+
+        try {
+            $this->priceCalculator->preload($products, $storeId);
+        } catch (Throwable $e) {
+            $this->logger->warning('bradProducts: prices could not be preloaded for the page', [
+                'store_id' => $storeId,
+                'error' => $e->getMessage(),
+                'exception' => get_class($e),
+            ]);
+        }
     }
 
     private function buildItem(Product $product, int $storeId): array
