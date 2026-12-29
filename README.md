@@ -60,16 +60,20 @@ view under **Real-time Sync Configuration → Nightly Catalog Check**:
 2. Set **Report only**. The products each check finds are listed in `var/log/bradsearch_catalog_check.csv`, the counts
    in `var/log/bradsearch.log`. Nothing is sent. Without the baseline the first reports list products BradSearch
    already has.
-3. Once the reports look right, set **Send changed products**. Until the baseline has finished nothing is sent, and an
+3. Ask BradSearch to move the full sync of every BradSearch store on this Magento from nightly to weekly. The check
+   sends nothing while any of them runs, so long nightly full syncs would leave it almost no time. Keep the weekly one:
+   some changes only a full sync sees.
+4. Once the reports look right, set **Send changed products**. Until the baseline has finished nothing is sent, and an
    admin system message says so.
 
 The check has its own cron group, `bradsearch_catalog_check`. Where cron runs named groups
 (`bin/magento cron:run --group=...`) instead of all of them, add that group, or the check never runs.
 
 The check sends 100 products at a time and waits until BradSearch has read them in every store view that sends, and it
-waits while a full sync runs. What BradSearch has not read after 30 minutes is sent again later, and the store view
-rests first: 10 minutes, then longer each time, up to 6 hours. `var/log/bradsearch.log` names the store view. When that
-repeats, check that your BradSearch application has this store view, or switch its check off.
+waits while a full sync of any store on the same Magento runs. What BradSearch has not read after 30 minutes is sent
+again later, and the store view rests first: 10 minutes, then longer each time, up to 6 hours.
+`var/log/bradsearch.log` names the store view. When that repeats, check that your BradSearch application has this store
+view, or switch its check off.
 
 BradSearch takes a limited number of pushes a minute from a store. The check pushes to a store at most every 12 seconds,
 leaving the rest to real-time sync. When BradSearch still refuses one of the check's pushes for coming too often (HTTP
