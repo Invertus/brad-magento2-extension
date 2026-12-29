@@ -94,6 +94,10 @@ settings) is compared before a page is built and again after it. Not seen is onl
 page is being built, and what is made and undone without BradSearch reading the product in between, which leaves
 BradSearch right. Where the check only reports, or is off, this comparison is not made.
 
+The check runs at 01:30 in Magento's default timezone. A website whose own timezone is more than 1 h 30 behind it is
+still on the day before then, so a catalog rule price that starts or ends that day reaches BradSearch with the next
+night's check.
+
 A real-time push is done once BradSearch has accepted it. Unlike the nightly check, real-time sync does not notice when
 BradSearch then fails to read the products. From extension 2.4.0 BradSearch must run its release with durable live sync
 (BRD-1580), which keeps an accepted push until its products are in search; BradSearch releases it first. With an older
