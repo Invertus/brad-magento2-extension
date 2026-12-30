@@ -247,7 +247,8 @@ class BradProducts implements ResolverInterface
                 $compareToId = null;
                 if ($lastId === null && $this->fetchRecorder->isCompared($storeId)) {
                     // Nothing there: the last page, which stands for every product after it.
-                    $compareToId = $this->idBefore($collection, ($currentPage + 1) * $pageSize);
+                    $compareToId = $this->idBefore($collection, ($currentPage + 1) * $pageSize)
+                        ?? $this->fetchRecorder->lastIdToCompare($fetchedIds === [] ? $previousLastId ?? 0 : max($fetchedIds));
                 }
                 $this->fetchRecorder->recordRange(
                     $storeId,
@@ -258,6 +259,9 @@ class BradProducts implements ResolverInterface
                     $compareToId
                 );
             }
+        } elseif ($namedIds === null) {
+            // No real-time sync to protect here, but the catalog check waits for this full sync all the same.
+            $this->fetchRecorder->recordRange($storeId, null, 0, null, $pageSize > 1);
         }
 
         // Read after the page has loaded. Plugins that filter the collection on load (stock, third

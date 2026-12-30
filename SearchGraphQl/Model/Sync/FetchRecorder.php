@@ -37,6 +37,12 @@ class FetchRecorder
     private const SYNC_STATE_TABLE = 'bradsearch_sync_state';
 
     /**
+     * BradSearch waits for the comparison. A catalog can end in any number of hidden or disabled products; the
+     * nightly check compares those further on.
+     */
+    private const MAX_COMPARED_AFTER_LAST_PAGE = 1000;
+
+    /**
      * @var array<int, array{0: int, 1: array{0: int, 1: int|null}, 2: int[]|null, 3: int, 4: int|null, 5: int|null}> store id,
      *      cursors, product ids (null for an id range), first id, last id (null: no end), last id to compare
      */
@@ -300,6 +306,32 @@ class FetchRecorder
         }
 
         return in_array($storeId, $this->checkedStoreIds, true);
+    }
+
+    /**
+     * @param int $afterId The last product of the last page
+     * @return int|null Where to stop comparing the products after it; null when they are few enough to compare all
+     */
+    public function lastIdToCompare(int $afterId): ?int
+    {
+        try {
+            $connection = $this->resource->getConnection();
+            $id = $connection->fetchOne(
+                $connection->select()
+                    ->from($this->resource->getTableName('catalog_product_entity'), ['entity_id'])
+                    ->where('entity_id > ?', $afterId)
+                    ->order('entity_id ASC')
+                    ->limit(1, self::MAX_COMPARED_AFTER_LAST_PAGE - 1)
+            );
+
+            return $id === false || $id === null ? null : (int)$id;
+        } catch (\Throwable $e) {
+            $this->logger->error('BradSearch Catalog check: Could not tell how far to compare what BradSearch reads', [
+                'error' => $e->getMessage()
+            ]);
+
+            return $afterId;
+        }
     }
 
     /**

@@ -205,6 +205,19 @@ class BradProductsResolveTest extends TestCase
         $this->resolve(['pageSize' => 2, 'currentPage' => 1]);
     }
 
+    public function testTheLastPageIsNotComparedFurtherThanTheRecorderSays(): void
+    {
+        $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
+        $this->fetchRecorder->method('isCompared')->willReturn(true);
+        $this->fetchRecorder->expects($this->once())->method('lastIdToCompare')->with(5)->willReturn(1005);
+        $this->priceCalculator->method('calculate')->willReturn(null);
+        $this->collectionYields([$this->product(4), $this->product(5)]);
+        $this->previousLastLookupReturns('4', false);
+        $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, [400, 70], 4, null, true, 1005);
+
+        $this->resolve(['pageSize' => 2, 'currentPage' => 1]);
+    }
+
     public function testAProductIsKeptWhenThePreviousPagesLastOneWasTakenOutAfterLoad(): void
     {
         $this->fetchRecorder->method('cursor')->willReturn([400, 70]);
@@ -297,14 +310,27 @@ class BradProductsResolveTest extends TestCase
         $this->resolve(['pageSize' => 2, 'currentPage' => 0]);
     }
 
-    public function testNothingIsRecordedWithoutALiveSyncCursor(): void
+    /**
+     * The catalog check pauses for a full sync of any store view, also one with real-time sync off.
+     */
+    public function testAFullSyncPageIsNotedWithoutALiveSyncCursor(): void
+    {
+        $this->fetchRecorder->method('cursor')->willReturn(null);
+        $this->collectionYields([]);
+        $this->fetchRecorder->expects($this->never())->method('record');
+        $this->fetchRecorder->expects($this->once())->method('recordRange')->with(1, null, 0, null, true);
+
+        $this->resolve();
+    }
+
+    public function testNamedProductsAreNotRecordedWithoutALiveSyncCursor(): void
     {
         $this->fetchRecorder->method('cursor')->willReturn(null);
         $this->collectionYields([]);
         $this->fetchRecorder->expects($this->never())->method('record');
         $this->fetchRecorder->expects($this->never())->method('recordRange');
 
-        $this->resolve();
+        $this->resolve(['pageSize' => 300, 'currentPage' => 0, 'filter' => ['entity_id' => ['in' => ['5']]]]);
     }
 
     public function testOrdersThePageByEntityIdAscending(): void

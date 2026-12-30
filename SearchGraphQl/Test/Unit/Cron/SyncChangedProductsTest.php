@@ -975,6 +975,41 @@ class SyncChangedProductsTest extends TestCase
         $this->cron([1])->execute();
     }
 
+    /**
+     * BradSearch reads a push of more than 600 products only after a running full sync, so marks do not make one.
+     */
+    public function testMarksFillAPushUpToTheLimitAndTheRestKeepTheirMarkAndTheirHash(): void
+    {
+        $marked = range(1001, 1600);
+        $this->changelogIds = [10, 1600]; // 1600 has a new change too, so it is not left out
+        $this->marks[1] = array_combine($marked, array_map(static fn (int $id): string => "t$id", $marked));
+        $all = array_merge([10], $marked);
+        $hashes = array_combine($all, array_map(static fn (int $id): string => "h$id", $all));
+        $this->changeFilter->method('filter')->willReturn([1 => [
+            'changed' => $all, 'moved' => $all, 'moved_for_parents' => $all, 'hashes' => $hashes, 'stored' => $hashes,
+        ]]);
+        $sent = array_values(array_diff($all, [1599]));
+        $this->notifier->expects($this->once())->method('notify')->with($sent, 1)->willReturn(true);
+        $this->changeFilter->expects($this->once())->method('store')->with(array_diff_key($hashes, [1599 => true]), 1);
+        $this->resendProducts->expects($this->once())->method('clear')
+            ->with(1, array_values(array_diff_key($this->marks[1], [1599 => true])));
+
+        $this->cron([1])->execute();
+    }
+
+    public function testAPushThatIsBigWithoutTheMarksTakesThemToo(): void
+    {
+        $this->changelogIds = range(1, 601);
+        $this->marks[1] = [1001 => 't1001'];
+        $all = array_merge($this->changelogIds, [1001]);
+        $this->changeFilter->method('filter')->willReturn([1 => [
+            'changed' => $all, 'moved' => [], 'moved_for_parents' => [], 'hashes' => [], 'stored' => [],
+        ]]);
+        $this->notifier->expects($this->once())->method('notify')->with($all, 1)->willReturn(true);
+
+        $this->cron([1])->execute();
+    }
+
     public function testTheParentOfAChangedProductIsMarkedBeforeThePushUnlessItIsSentToo(): void
     {
         $this->parents = [11 => [72], 12 => [73]];

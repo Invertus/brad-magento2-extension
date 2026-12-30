@@ -464,6 +464,39 @@ class FetchRecorderTest extends TestCase
         $this->assertSame([['entity_id > ?', 4], ['entity_id <= ?', 9]], $where);
     }
 
+    /**
+     * @dataProvider comparisonEnds
+     * @param string|false $found
+     */
+    public function testAtMostAThousandProductsAfterTheLastPageAreCompared($found, ?int $expected): void
+    {
+        $select = $this->createMock(Select::class);
+        foreach (['from', 'where', 'order'] as $chained) {
+            $select->method($chained)->willReturnSelf();
+        }
+        $select->expects($this->once())->method('limit')->with(1, 999)->willReturnSelf();
+        $this->connection = $this->createMock(AdapterInterface::class);
+        $this->connection->method('select')->willReturn($select);
+        $this->connection->method('fetchOne')->willReturn($found);
+
+        $this->assertSame($expected, $this->recorder()->lastIdToCompare(5));
+    }
+
+    /**
+     * @return array<string, array{0: string|false, 1: int|null}>
+     */
+    public static function comparisonEnds(): array
+    {
+        return ['more than that' => ['1005', 1005], 'fewer: all of them' => [false, null]];
+    }
+
+    public function testAFailedLookupOfTheEndStillAnswersTheRead(): void
+    {
+        $this->connection->method('fetchOne')->willThrowException(new \RuntimeException('gone away'));
+
+        $this->assertSame(5, $this->recorder()->lastIdToCompare(5));
+    }
+
     public function testAReadIsAnsweredThoughTheStoreViewsToCompareAreNotKnown(): void
     {
         $stores = $this->createMock(CatalogCheckStores::class);

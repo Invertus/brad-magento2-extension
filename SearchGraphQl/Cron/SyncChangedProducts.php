@@ -34,7 +34,8 @@ class SyncChangedProducts
 
     /**
      * One price change can mark thousands of bundles. BradSearch reads up to this many products of a push with one
-     * request at a time and reads a bigger push with several side by side, so the rest waits for the next runs.
+     * request at a time and reads a bigger push with several side by side, or after a running full sync, so the rest
+     * waits for the next runs. The push's other products count too, see withoutExcessMarks().
      */
     private const MAX_MARKED = 600;
 
@@ -631,7 +632,7 @@ class SyncChangedProducts
      * @param int $storeId
      * @param array{0: SyncState, 1: int[], 2: int[], 3: array<int, bool>, 4: array<int, string>} $changes
      * @param array<int, true> $waiting
-     * @return array<string, mixed> send, forced, hold, release, sentAtLimit (int[] each) and resend
+     * @return array<string, mixed> send, forced, hold, release, sentAtLimit, onlyMarked (int[] each) and resend
      *         (marked product => token)
      */
     private function plan(int $storeId, array $changes, array $waiting): array
@@ -658,6 +659,7 @@ class SyncChangedProducts
             }
         }
         $plan['forced'] = array_values(array_intersect(array_keys($resend), $plan['send']));
+        $plan['onlyMarked'] = array_keys(array_diff_key($resend, array_flip($changelogIds), $held));
 
         if (!empty($plan['sentAtLimit'])) {
             $this->logger->warning('BradSearch Sync: Sending products Magento has not indexed after the hold limit', [
@@ -728,6 +730,9 @@ class SyncChangedProducts
         ?array $filtered,
         int $currentVersion
     ): void {
+        if ($filtered !== null) {
+            $filtered = $this->withoutExcessMarks($filtered, $plan['onlyMarked']);
+        }
         $productIds = $filtered === null ? $plan['send'] : $filtered['changed'];
 
         if (empty($productIds)) {
@@ -767,6 +772,37 @@ class SyncChangedProducts
                 'product_count' => count($productIds)
             ]);
         }
+    }
+
+    /**
+     * Leave out the marked products that would make this push a big one. They keep their mark and their stored
+     * hash, as if this run had not read them. A push that is big without them takes them all.
+     *
+     * @param array{changed: int[], moved: int[], moved_for_parents: int[], hashes: array<int, string>, stored: array<int, string|null>} $filtered
+     * @param int[] $onlyMarked Products this run checks for no other reason than their mark
+     * @return array{changed: int[], moved: int[], moved_for_parents: int[], hashes: array<int, string>, stored: array<int, string|null>}
+     */
+    private function withoutExcessMarks(array $filtered, array $onlyMarked): array
+    {
+        $marked = array_values(array_intersect($filtered['changed'], $onlyMarked));
+        $room = self::MAX_MARKED - (count($filtered['changed']) - count($marked));
+        if ($room < 0 || count($marked) <= $room) {
+            return $filtered;
+        }
+
+        $left = array_flip(array_slice($marked, $room));
+        foreach (['changed', 'moved', 'moved_for_parents'] as $list) {
+            $filtered[$list] = array_values(array_filter(
+                $filtered[$list] ?? [],
+                static function (int $id) use ($left): bool {
+                    return !isset($left[$id]);
+                }
+            ));
+        }
+        $filtered['hashes'] = array_diff_key($filtered['hashes'], $left);
+        $filtered['stored'] = array_diff_key($filtered['stored'], $left);
+
+        return $filtered;
     }
 
     /**
