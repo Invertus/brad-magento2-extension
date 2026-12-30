@@ -46,10 +46,13 @@ class ResendProducts
     }
 
     /**
+     * The tokens are random, so in their order every mark gets its turn, however many new ones keep coming.
+     *
      * @param int $storeId
+     * @param int $limit
      * @return array<int, string> product id => token of its mark
      */
-    public function forStore(int $storeId): array
+    public function forStore(int $storeId, int $limit): array
     {
         $connection = $this->resource->getConnection();
         $marks = [];
@@ -57,6 +60,8 @@ class ResendProducts
             $connection->select()
                 ->from($this->resource->getTableName(self::TABLE), ['product_id', 'token'])
                 ->where('store_id = ?', $storeId)
+                ->order('token ASC')
+                ->limit($limit)
         ) as $productId => $token) {
             $marks[(int)$productId] = (string)$token;
         }

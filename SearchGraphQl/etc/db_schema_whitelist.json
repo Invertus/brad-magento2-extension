@@ -58,5 +58,31 @@
         "constraint": {
             "PRIMARY": true
         }
+    },
+    "bradsearch_catalog_check_queue": {
+        "column": {
+            "store_id": true,
+            "product_id": true,
+            "forced": true,
+            "deletion": true,
+            "token": true
+        },
+        "index": {
+            "BRADSEARCH_CATALOG_CHECK_QUEUE_STORE_ID_DELETION": true
+        },
+        "constraint": {
+            "PRIMARY": true
+        }
+    },
+    "bradsearch_related_fingerprint": {
+        "column": {
+            "store_id": true,
+            "type": true,
+            "entity_id": true,
+            "hash": true
+        },
+        "constraint": {
+            "PRIMARY": true
+        }
     }
 }
