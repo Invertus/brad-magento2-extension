@@ -56,6 +56,71 @@
         </arguments>
     </type>
 
+    <!-- Nightly catalog check: finds what the changelogs missed and sends it in small batches -->
+    <!-- Not the DebugLogger: the nightly result must be in the log without debug logging. -->
+    <type name="BradSearch\SearchGraphQl\Cron\CheckCatalog">
+        <arguments>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\VirtualLogger</argument>
+        </arguments>
+    </type>
+
+    <type name="BradSearch\SearchGraphQl\Cron\SendCheckedProducts">
+        <arguments>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\DebugLogger</argument>
+        </arguments>
+    </type>
+
+    <type name="BradSearch\SearchGraphQl\Model\Sync\CatalogCheck">
+        <arguments>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\VirtualLogger</argument>
+        </arguments>
+    </type>
+
+    <type name="BradSearch\SearchGraphQl\Model\Sync\CatalogCheckReport">
+        <arguments>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\VirtualLogger</argument>
+        </arguments>
+    </type>
+
+    <!-- A price calculator that reads other store-wide settings adds a providers item. -->
+    <type name="BradSearch\SearchGraphQl\Model\Sync\StoreWideSettings">
+        <arguments>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\VirtualLogger</argument>
+            <argument name="providers" xsi:type="array">
+                <item name="magento" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\MagentoStoreSettings</item>
+            </argument>
+        </arguments>
+    </type>
+
+    <type name="Magento\Framework\Console\CommandListInterface">
+        <arguments>
+            <argument name="commands" xsi:type="array">
+                <item name="bradsearch_catalog_check_baseline" xsi:type="object">BradSearch\SearchGraphQl\Console\Command\CatalogCheckBaseline</item>
+                <item name="bradsearch_catalog_check_accept" xsi:type="object">BradSearch\SearchGraphQl\Console\Command\CatalogCheckAccept</item>
+            </argument>
+        </arguments>
+    </type>
+
+    <!-- Every bin/magento call builds every command: with proxies that needs no database. -->
+    <type name="BradSearch\SearchGraphQl\Console\Command\CatalogCheckBaseline">
+        <arguments>
+            <argument name="stores" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\CatalogCheckStores\Proxy</argument>
+            <argument name="check" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\CatalogCheck\Proxy</argument>
+            <argument name="settings" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\StoreWideSettings\Proxy</argument>
+            <argument name="baselines" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\CatalogCheckBaselines\Proxy</argument>
+            <argument name="queue" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\CatalogCheckQueue\Proxy</argument>
+            <argument name="notices" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\CatalogCheckNotices\Proxy</argument>
+        </arguments>
+    </type>
+
+    <type name="BradSearch\SearchGraphQl\Console\Command\CatalogCheckAccept">
+        <arguments>
+            <argument name="queue" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\CatalogCheckQueue\Proxy</argument>
+            <argument name="fingerprints" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\RelatedFingerprints\Proxy</argument>
+            <argument name="notices" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\CatalogCheckNotices\Proxy</argument>
+        </arguments>
+    </type>
+
     <type name="BradSearch\SearchGraphQl\Model\Sync\ChangelogReader">
         <arguments>
             <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\DebugLogger</argument>
@@ -75,6 +140,8 @@
         <arguments>
             <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\DebugLogger</argument>
             <argument name="stockChangelogReader" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\StockChangelogReader</argument>
+            <!-- Built only where the catalog check sends: it needs Magento's tax calculation. -->
+            <argument name="relatedData" xsi:type="object">BradSearch\SearchGraphQl\Model\Sync\RelatedDataComparison\Proxy</argument>
         </arguments>
     </type>
 

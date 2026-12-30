@@ -29,6 +29,11 @@ class WebhookNotifier
      */
     private const HEADER_CHANGES_ONLY = 'X-BradSearch-Changes-Only';
 
+    /**
+     * BradSearch counts a store's pushes per minute: without a Retry-After, the next window is at most this far away
+     */
+    private const RATE_LIMIT_WAIT = 60;
+
     private const TIMEOUT = 30;
     private const CONNECT_TIMEOUT = 10;
 
@@ -51,6 +56,16 @@ class WebhookNotifier
      * @var LoggerInterface
      */
     private LoggerInterface $logger;
+
+    /**
+     * @var bool
+     */
+    private bool $refused = false;
+
+    /**
+     * @var int|null
+     */
+    private ?int $rateLimitWait = null;
 
     /**
      * @param Curl $curl
@@ -86,6 +101,38 @@ class WebhookNotifier
     }
 
     /**
+     * Equal for store views that push to the same store in BradSearch
+     *
+     * @param int $storeId
+     * @return string
+     */
+    public function destination(int $storeId): string
+    {
+        return (string)hash('sha256', $this->getWebhookUrl($storeId) . "\n" . $this->getSecureToken($storeId));
+    }
+
+    /**
+     * Whether BradSearch certainly did not take the last push: no request reached it, or it answered 4xx. After
+     * a timeout or a 5xx it may be reading the products all the same.
+     *
+     * @return bool
+     */
+    public function wasRefused(): bool
+    {
+        return $this->refused;
+    }
+
+    /**
+     * Whether BradSearch refused the last push because the store was told of changes too often, and for how long
+     *
+     * @return int|null Seconds to wait, as its Retry-After says; null when it did not refuse for that
+     */
+    public function rateLimitWait(): ?int
+    {
+        return $this->rateLimitWait;
+    }
+
+    /**
      * Send webhook notification with changed product IDs
      *
      * @param array $productIds Array of product IDs that changed
@@ -103,8 +150,11 @@ class WebhookNotifier
 
         $webhookUrl = $this->getWebhookUrl($storeId);
         $secureToken = $this->getSecureToken($storeId);
+        $this->refused = false;
+        $this->rateLimitWait = null;
 
         if (empty($webhookUrl)) {
+            $this->refused = true;
             $this->logger->warning('BradSearch: Webhook URL not configured', [
                 'store_id' => $storeId
             ]);
@@ -134,6 +184,10 @@ class WebhookNotifier
                 return true;
             }
 
+            $this->refused = $statusCode >= 400 && $statusCode < 500;
+            if ($statusCode === 429) {
+                $this->rateLimitWait = $this->retryAfter();
+            }
             $this->logger->error('BradSearch: Webhook notification failed', [
                 'store_id' => $storeId,
                 'product_count' => count($productIds),
@@ -142,6 +196,8 @@ class WebhookNotifier
             ]);
             return false;
         } catch (\Exception $e) {
+            // curl's own words for a connection that was never made; the client passes on no error number.
+            $this->refused = preg_match('/^(Could not resolve|Failed to connect)/i', $e->getMessage()) === 1;
             $this->logger->error('BradSearch: Webhook notification exception', [
                 'store_id' => $storeId,
                 'product_count' => count($productIds),
@@ -149,6 +205,20 @@ class WebhookNotifier
             ]);
             return false;
         }
+    }
+
+    /**
+     * @return int Seconds: Retry-After is a number of them or a date
+     */
+    private function retryAfter(): int
+    {
+        $value = trim((string)(array_change_key_case($this->curl->getHeaders())['retry-after'] ?? ''));
+        if (ctype_digit($value)) {
+            return (int)$value;
+        }
+        $time = $value === '' ? false : strtotime($value);
+
+        return $time === false ? self::RATE_LIMIT_WAIT : max(0, $time - time());
     }
 
     /**

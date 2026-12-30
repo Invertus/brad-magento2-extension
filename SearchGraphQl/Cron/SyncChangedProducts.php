@@ -28,6 +28,17 @@ use Psr\Log\LoggerInterface;
  */
 class SyncChangedProducts
 {
+    private const NOTHING_CHANGED = [
+        'changed' => [], 'moved' => [], 'moved_for_parents' => [], 'hashes' => [], 'stored' => [],
+    ];
+
+    /**
+     * One price change can mark thousands of bundles. BradSearch reads up to this many products of a push with one
+     * request at a time and reads a bigger push with several side by side, or after a running full sync, so the rest
+     * waits for the next runs. The push's other products count too, see withoutExcessMarks().
+     */
+    private const MAX_MARKED = 600;
+
     /**
      * @var ChangelogReader
      */
@@ -249,7 +260,7 @@ class SyncChangedProducts
                     $storeId,
                     $syncState,
                     $plans[$storeId],
-                    $filtered === null ? null : ($filtered[$storeId] ?? ['changed' => [], 'hashes' => []]),
+                    $filtered === null ? null : ($filtered[$storeId] ?? self::NOTHING_CHANGED),
                     $currentVersion
                 );
             } catch (\Exception $e) {
@@ -283,7 +294,7 @@ class SyncChangedProducts
         $lastStockVersionId = $syncState->getLastStockVersionId();
 
         $held = $this->holding ? $this->heldProducts->forStore($storeId) : [];
-        $resend = $this->resending ? $this->resendProducts->forStore($storeId) : [];
+        $resend = $this->resending ? $this->resendProducts->forStore($storeId, self::MAX_MARKED) : [];
         $others = array_keys($held + array_fill_keys(array_keys($resend), false));
 
         $searchNew = $currentVersion > $lastVersionId;
@@ -339,7 +350,7 @@ class SyncChangedProducts
      *
      * @param array<int, int[]> $productIdsByStore
      * @param array<int, int[]> $forcedByStore Products to send whatever their hash
-     * @return array<int, array{changed: int[], hashes: array<int, string>}>|null Null sends everything
+     * @return array<int, array{changed: int[], moved: int[], moved_for_parents: int[], hashes: array<int, string>, stored: array<int, string|null>}>|null Null sends everything
      */
     private function filterChanges(array $productIdsByStore, array $forcedByStore): ?array
     {
@@ -621,7 +632,7 @@ class SyncChangedProducts
      * @param int $storeId
      * @param array{0: SyncState, 1: int[], 2: int[], 3: array<int, bool>, 4: array<int, string>} $changes
      * @param array<int, true> $waiting
-     * @return array<string, mixed> send, forced, hold, release, sentAtLimit (int[] each) and resend
+     * @return array<string, mixed> send, forced, hold, release, sentAtLimit, onlyMarked (int[] each) and resend
      *         (marked product => token)
      */
     private function plan(int $storeId, array $changes, array $waiting): array
@@ -648,6 +659,7 @@ class SyncChangedProducts
             }
         }
         $plan['forced'] = array_values(array_intersect(array_keys($resend), $plan['send']));
+        $plan['onlyMarked'] = array_keys(array_diff_key($resend, array_flip($changelogIds), $held));
 
         if (!empty($plan['sentAtLimit'])) {
             $this->logger->warning('BradSearch Sync: Sending products Magento has not indexed after the hold limit', [
@@ -707,7 +719,7 @@ class SyncChangedProducts
      * @param int $storeId
      * @param SyncState $syncState
      * @param array<string, mixed> $plan From plan()
-     * @param array{changed: int[], hashes: array<int, string>}|null $filtered Null sends every product to send
+     * @param array{changed: int[], moved: int[], moved_for_parents: int[], hashes: array<int, string>, stored: array<int, string|null>}|null $filtered Null sends every product to send
      * @param int $currentVersion
      * @return void
      */
@@ -718,11 +730,20 @@ class SyncChangedProducts
         ?array $filtered,
         int $currentVersion
     ): void {
+        if ($filtered !== null) {
+            $filtered = $this->withoutExcessMarks($filtered, $plan['onlyMarked']);
+        }
         $productIds = $filtered === null ? $plan['send'] : $filtered['changed'];
 
         if (empty($productIds)) {
             $this->moveOn($syncState, $plan, [], $currentVersion);
             return;
+        }
+
+        $claim = '';
+        if ($filtered !== null) {
+            $this->markParents($storeId, $filtered['moved_for_parents'], $productIds);
+            $claim = $this->changeFilter->claim($filtered['stored'], $filtered['hashes'], $storeId);
         }
 
         // Send webhook notification
@@ -731,7 +752,7 @@ class SyncChangedProducts
         if ($success) {
             // A stored hash means BradSearch was told, so it is written only after the 2xx.
             if ($filtered !== null) {
-                $this->changeFilter->store($filtered['hashes'], $storeId);
+                $this->changeFilter->store($filtered['hashes'], $storeId, $claim);
             } else {
                 // Sent without the filter: BradSearch now holds what it fetches, not what the stored hash
                 // says, so a later change back to the stored state must not be dropped.
@@ -750,6 +771,62 @@ class SyncChangedProducts
                 'store_id' => $storeId,
                 'product_count' => count($productIds)
             ]);
+        }
+    }
+
+    /**
+     * Leave out the marked products that would make this push a big one. They keep their mark and their stored
+     * hash, as if this run had not read them. A push that is big without them takes them all.
+     *
+     * @param array{changed: int[], moved: int[], moved_for_parents: int[], hashes: array<int, string>, stored: array<int, string|null>} $filtered
+     * @param int[] $onlyMarked Products this run checks for no other reason than their mark
+     * @return array{changed: int[], moved: int[], moved_for_parents: int[], hashes: array<int, string>, stored: array<int, string|null>}
+     */
+    private function withoutExcessMarks(array $filtered, array $onlyMarked): array
+    {
+        $marked = array_values(array_intersect($filtered['changed'], $onlyMarked));
+        $room = self::MAX_MARKED - (count($filtered['changed']) - count($marked));
+        if ($room < 0 || count($marked) <= $room) {
+            return $filtered;
+        }
+
+        $left = array_flip(array_slice($marked, $room));
+        foreach (['changed', 'moved', 'moved_for_parents'] as $list) {
+            $filtered[$list] = array_values(array_filter(
+                $filtered[$list] ?? [],
+                static function (int $id) use ($left): bool {
+                    return !isset($left[$id]);
+                }
+            ));
+        }
+        $filtered['hashes'] = array_diff_key($filtered['hashes'], $left);
+        $filtered['stored'] = array_diff_key($filtered['stored'], $left);
+
+        return $filtered;
+    }
+
+    /**
+     * A bundle's, grouped or configurable product's price comes from its children, but its hash holds only
+     * their ids, so the filter drops it when a child's data changes. Marked, it is sent by one of the next runs
+     * whatever its hash. Before the push: once the child's hash is stored nothing else tells its parent changed.
+     *
+     * @param int $storeId
+     * @param int[] $moved Products where something moved that a parent uses
+     * @param int[] $productIds Every product about to be sent
+     * @return void
+     */
+    private function markParents(int $storeId, array $moved, array $productIds): void
+    {
+        if (!$this->resending) {
+            return;
+        }
+
+        $parents = array_diff(
+            array_merge([], ...array_values($this->productRelations->parentsOf($moved))),
+            $productIds
+        );
+        if (!empty($parents)) {
+            $this->resendProducts->mark($storeId, $parents);
         }
     }
 

@@ -53,6 +53,32 @@
             <column name="product_id"/>
         </constraint>
     </table>
+    <table name="bradsearch_catalog_check_queue" resource="default" engine="innodb" comment="BradSearch Products The Catalog Check Found Different">
+        <column xsi:type="smallint" name="store_id" unsigned="true" nullable="false" comment="Store ID"/>
+        <column xsi:type="int" name="product_id" unsigned="true" nullable="false" comment="Product ID"/>
+        <column xsi:type="smallint" name="forced" unsigned="true" nullable="false" default="0" comment="Send whatever the hash"/>
+        <column xsi:type="smallint" name="deletion" unsigned="true" nullable="false" default="0" comment="0: none, 1: held until accepted, 2: to send"/>
+        <column xsi:type="varchar" name="token" length="32" nullable="false" comment="New at every mark"/>
+        <constraint xsi:type="primary" referenceId="PRIMARY">
+            <column name="store_id"/>
+            <column name="product_id"/>
+        </constraint>
+        <index referenceId="BRADSEARCH_CATALOG_CHECK_QUEUE_STORE_ID_DELETION" indexType="btree">
+            <column name="store_id"/>
+            <column name="deletion"/>
+        </index>
+    </table>
+    <table name="bradsearch_related_fingerprint" resource="default" engine="innodb" comment="BradSearch Names And Other Data Products Show, As Last Handled">
+        <column xsi:type="smallint" name="store_id" unsigned="true" nullable="false" comment="Store ID"/>
+        <column xsi:type="varchar" name="type" length="16" nullable="false" comment="category, option, attribute or product"/>
+        <column xsi:type="int" name="entity_id" unsigned="true" nullable="false" comment="Entity ID"/>
+        <column xsi:type="varchar" name="hash" length="32" nullable="false" comment="MD5 of what it shows"/>
+        <constraint xsi:type="primary" referenceId="PRIMARY">
+            <column name="store_id"/>
+            <column name="type"/>
+            <column name="entity_id"/>
+        </constraint>
+    </table>
     <table name="bradsearch_stock_status" resource="default" engine="innodb" comment="BradSearch Stock Status Last Seen By The Sync">
         <column xsi:type="int" name="product_id" unsigned="true" nullable="false" comment="Product ID"/>
         <column xsi:type="smallint" name="website_id" unsigned="true" nullable="false" comment="Website ID"/>

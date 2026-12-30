@@ -70,11 +70,21 @@ class ResendProductsTest extends TestCase
         $this->resend()->clear(3, ['a', 'b']);
     }
 
-    public function testForStoreReturnsTokensByProduct(): void
+    /**
+     * In the order of their random tokens: by product id the first 600 could keep the rest waiting for good.
+     */
+    public function testForStoreReturnsTokensByProductInRandomOrderUpToTheLimit(): void
     {
+        $select = $this->createMock(Select::class);
+        $select->method('from')->willReturnSelf();
+        $select->method('where')->willReturnSelf();
+        $select->expects($this->once())->method('order')->with('token ASC')->willReturnSelf();
+        $select->expects($this->once())->method('limit')->with(600)->willReturnSelf();
+        $this->connection = $this->createMock(AdapterInterface::class);
+        $this->connection->method('select')->willReturn($select);
         $this->connection->method('fetchPairs')->willReturn(['11' => 'a', '12' => 'b']);
 
-        $this->assertSame([11 => 'a', 12 => 'b'], $this->resend()->forStore(3));
+        $this->assertSame([11 => 'a', 12 => 'b'], $this->resend()->forStore(3, 600));
     }
 
     public function testNothingToMarkOrClearWritesNothing(): void

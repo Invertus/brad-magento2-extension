@@ -190,6 +190,41 @@ so list every attribute your calculator reads from the default-scope product
 </type>
 ```
 
+### 6. Report store-wide settings to the nightly catalog check
+
+A setting your calculator applies to every product (a coefficient, a shipping
+rate table) changes no product, so no hash moves. Implement
+`BradSearch\SearchGraphQl\Api\StoreWideSettingsProviderInterface` and return the
+values for the store view; the check sends the whole store view when they change:
+
+```xml
+<type name="BradSearch\SearchGraphQl\Model\Sync\StoreWideSettings">
+    <arguments>
+        <argument name="providers" xsi:type="array">
+            <item name="your_prices" xsi:type="object">Vendor\YourModule\Model\YourPriceSettings</item>
+        </argument>
+    </arguments>
+</type>
+```
+
+Read each value at the scope your calculator reads it at. Magento's tax and currency settings are covered already:
+the tax rates a guest at the default address pays and the ones at the shipping origin. If your calculator asks for
+another rate, return that rate, per product tax class.
+
+Attributes your calculator reads from the default-scope product or from the website's default store view belong in a
+`ProductHashAttributeProviderInterface` (step 5): they are hashed at both. A new or removed provider needs
+`bin/magento bradsearch:catalog-check:baseline` and a full sync; until then the nightly check sends nothing.
+
+### 7. Load data for the whole page at once (optional)
+
+`bradProducts` prices up to 300 products per page. If your calculator runs
+its own queries for each product, also implement
+[`BradSearch\SearchGraphQl\Api\PricePreloaderInterface`](Api/PricePreloaderInterface.php)
+on it. `preload(array $products, int $storeId)` is called once per page,
+before the first `calculate()`, so you can load the data in one query.
+`calculate()` must still work for a product that was not preloaded: if
+`preload()` throws, the page logs a warning and is priced without it.
+
 ### Enable, compile, verify
 
 ```bash
