@@ -89,6 +89,12 @@
       <code><![CDATA[CURLOPT_TIMEOUT]]></code>
     </InvalidArgument>
   </file>
+  <file src="SearchGraphQl/Model/Api/KeyCheck.php">
+    <InvalidArgument>
+      <code><![CDATA[CURLOPT_CONNECTTIMEOUT]]></code>
+      <code><![CDATA[CURLOPT_TIMEOUT]]></code>
+    </InvalidArgument>
+  </file>
   <file src="SearchGraphQl/Model/Price/VanillaMagentoPriceCalculator.php">
     <InvalidArgument>
       <code><![CDATA[$product]]></code>

@@ -1,0 +1,41 @@
+<?php
+/**
+ * Copyright © BradSearch. All rights reserved.
+ */
+
+/**
+ * @var \BradSearch\SearchGraphQl\Block\Adminhtml\ConnectionStatus $block
+ * @var \Magento\Framework\Escaper $escaper
+ * @var \Magento\Framework\View\Helper\SecureHtmlRenderer $secureRenderer
+ */
+?>
+<div id="bradsearch-connection" aria-live="polite">
+    <div class="message message-notice"><?= $escaper->escapeHtml(__('Checking the saved API key...')) ?></div>
+</div>
+<?php
+$checkUrl = $escaper->escapeJs($block->getCheckUrl());
+$failed = $escaper->escapeJs(__('The API key was not checked. Reload this page to try again.'));
+$script = <<<SCRIPT
+require(['jquery'], function (\$) {
+    var status = \$('#bradsearch-connection');
+
+    function fail() {
+        status.html(\$('<div class="message message-warning warning"></div>').text('{$failed}'));
+    }
+
+    \$.ajax({
+        url: '{$checkUrl}',
+        type: 'POST',
+        dataType: 'json',
+        data: {form_key: window.FORM_KEY}
+    }).done(function (response) {
+        if (response && response.html) {
+            status.html(response.html);
+        } else {
+            fail();
+        }
+    }).fail(fail);
+});
+SCRIPT;
+?>
+<?= /* @noEscape */ $secureRenderer->renderTag('script', [], $script, false) ?>

@@ -25,7 +25,7 @@ Magento 2 modules for integrating BradSearch with your store's GraphQL layer.
 ## Installation
 
 ```bash
-composer require bradsearch/magento-extension:^1.0
+composer require bradsearch/magento-extension:^2.4
 bin/magento module:enable BradSearch_Analytics BradSearch_Autocomplete BradSearch_ProductFeatures BradSearch_SearchGraphQl
 bin/magento setup:upgrade
 bin/magento setup:di:compile
@@ -36,7 +36,15 @@ bin/magento cache:clean
 
 **Stores → Configuration → BradSearch** in Magento Admin.
 
-You'll need API credentials from your BradSearch account.
+To connect a store view, open **Search Settings → Private Endpoint (BradSearch Sync)**, paste the **Private API Key** from
+the BradSearch dashboard, set **Enable Private Endpoint** to Yes and save. The key can differ between store views.
+
+The top of the page then shows whether BradSearch knows the key. It is checked each time the page opens, so also after
+every save, with one request per different key in the chosen scope. The server needs outgoing HTTPS access to
+`dashboard.bradsearch.com`. When BradSearch does not answer within 5 seconds the page says so; saving never depends on it.
+
+A test shop that uses another BradSearch server needs its address in the `core_config_data` table, path
+`bradsearch_search/general/dashboard_url`, and then `bin/magento cache:flush`. There is no field for it in the admin.
 
 Turn live sync on in every store view your BradSearch application reads. Each store view
 sends only the products whose data changed in that store view, so a change seen only in a

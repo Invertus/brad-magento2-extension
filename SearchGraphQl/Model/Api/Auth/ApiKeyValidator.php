@@ -95,7 +95,7 @@ class ApiKeyValidator
      * @param int $storeId
      * @return bool
      */
-    private function isEnabled(int $storeId): bool
+    public function isEnabled(int $storeId): bool
     {
         return $this->scopeConfig->isSetFlag(
             self::CONFIG_PATH_ENABLED,
@@ -129,7 +129,7 @@ class ApiKeyValidator
      * @param int $storeId
      * @return string|null
      */
-    private function getConfiguredApiKey(int $storeId): ?string
+    public function getConfiguredApiKey(int $storeId): ?string
     {
         $configuredKey = $this->scopeConfig->getValue(
             self::CONFIG_PATH_PRIVATE_API_KEY,
