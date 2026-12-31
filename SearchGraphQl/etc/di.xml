@@ -218,6 +218,12 @@
         </arguments>
     </type>
 
+    <type name="BradSearch\SearchGraphQl\Model\Api\KeyCheck">
+        <arguments>
+            <argument name="logger" xsi:type="object">BradSearch\SearchGraphQl\Model\Logger\DebugLogger</argument>
+        </arguments>
+    </type>
+
     <type name="BradSearch\SearchGraphQl\Model\MockData\ProductsProvider">
         <arguments>
             <argument name="apiClient" xsi:type="object">BradSearch\SearchGraphQl\Model\Api\Client</argument>

@@ -50,6 +50,7 @@ Deployment: `./deploy-bradsearch.sh` (use `--dry-run` first, `--compile` for DI 
 - `Model/Sync/ChangelogReader.php` - Reads ElasticSuite changelog
 - `Model/Sync/ChangeFilter.php` - Drops changelog products whose indexed data did not change (`ProductStateReader` reads the rows, `ProductStateHasher` hashes them)
 - `Cron/SyncChangedProducts.php` - Sync orchestration
+- `Model/Api/KeyCheck.php` - Asks BradSearch about the saved private API keys, for the status block on top of the Search Settings page (`Controller/Adminhtml/Connection/Check.php`, called after the page has loaded). Nothing runs during the save and no answer is stored
 - `etc/di.xml` - 125-line DI config, virtual types for dedicated logger
 
 **Logging**: All modules log to `var/log/bradsearch.log` via a dedicated virtual type logger configured in `di.xml`.

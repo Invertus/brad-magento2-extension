@@ -1,0 +1,82 @@
+<?php
+/**
+ * Copyright © BradSearch. All rights reserved.
+ */
+
+use BradSearch\SearchGraphQl\Model\Api\KeyCheck;
+
+/**
+ * @var \Magento\Backend\Block\Template $block
+ * @var \Magento\Framework\Escaper $escaper
+ */
+$classes = [
+    KeyCheck::NO_KEY => 'message-notice notice',
+    KeyCheck::CONNECTED => 'message-success success',
+    KeyCheck::INVALID_KEY => 'message-error error',
+];
+?>
+<?php foreach ($block->getData('results') as $result): ?>
+    <?php
+    $link = $result['dashboard_url'];
+    $linkText = __('Open BradSearch dashboard');
+    $nextStep = null;
+
+    switch ($result['state']) {
+        case KeyCheck::CONNECTED:
+            $title = __('Connected to BradSearch');
+            if ($result['setup_finished'] === true) {
+                $nextStep = __('Onboarding finished');
+                $text = __('Search settings, previews and going live are managed in the BradSearch dashboard.');
+            } elseif ($result['setup_finished'] === false) {
+                $nextStep = __('Last step: go back to the BradSearch dashboard');
+                $text = __('Click Test connection, then Finish. Search is not shown to your shoppers until you turn it on later.');
+                $linkText = __('Continue in BradSearch dashboard');
+            } else {
+                $nextStep = __('Check your setup in the BradSearch dashboard');
+                $text = __('We could not check if your setup is finished. Open the dashboard to see if anything is left to do.');
+            }
+            break;
+        case KeyCheck::INVALID_KEY:
+            $title = __('Wrong API key');
+            $text = __('This API key does not match any BradSearch store. Copy the Private API Key again from the BradSearch dashboard, paste it under Private Endpoint (BradSearch Sync) and click Save Config.');
+            $link .= '/search/sync';
+            break;
+        case KeyCheck::TOO_MANY_ATTEMPTS:
+            $title = __('Saved, could not check the API key');
+            $text = __('Too many key checks. Wait a minute, then reload this page.');
+            break;
+        case KeyCheck::UNREACHABLE:
+            $title = __('Saved, could not check the API key');
+            $text = __('Your shop could not reach BradSearch, so the key was not checked. Reload this page in a few minutes.');
+            break;
+        default:
+            $title = __('No API key saved');
+            $text = __('Copy the Private API Key from the BradSearch dashboard, paste it under Private Endpoint (BradSearch Sync) and click Save Config.');
+            $link .= '/search/sync';
+    }
+    ?>
+    <div class="message <?= $escaper->escapeHtmlAttr($classes[$result['state']] ?? 'message-warning warning') ?>">
+        <strong><?= $escaper->escapeHtml($title) ?></strong><br/>
+        <?php if ($result['store_name'] !== null): ?>
+            <?= $escaper->escapeHtml(__('Store: %1', $result['store_name'])) ?><br/>
+        <?php endif; ?>
+        <?= $escaper->escapeHtml(__('Store views: %1', implode(', ', $result['store_views']))) ?><br/>
+        <?php if ($result['last4'] !== ''): ?>
+            <?= $escaper->escapeHtml(__('API key ending in %1', $result['last4'])) ?><br/>
+        <?php endif; ?>
+        <br/>
+        <?php if ($nextStep !== null): ?>
+            <strong><?= $escaper->escapeHtml($nextStep) ?></strong><br/>
+        <?php endif; ?>
+        <?= $escaper->escapeHtml($text) ?><br/>
+        <br/>
+        <a class="action-default" href="<?= $escaper->escapeUrl($link) ?>" target="_blank" rel="noopener noreferrer"><?= $escaper->escapeHtml($linkText) ?></a>
+    </div>
+    <?php if ($result['endpoint_off'] !== []): ?>
+        <div class="message message-warning warning">
+            <strong><?= $escaper->escapeHtml(__('"Enable Private Endpoint" is set to No')) ?></strong><br/>
+            <?= $escaper->escapeHtml(__('Store views: %1', implode(', ', $result['endpoint_off']))) ?><br/>
+            <?= $escaper->escapeHtml(__('BradSearch cannot read your products until you set it to Yes under Private Endpoint (BradSearch Sync).')) ?>
+        </div>
+    <?php endif; ?>
+<?php endforeach; ?>

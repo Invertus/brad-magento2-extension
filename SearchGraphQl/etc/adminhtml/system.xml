@@ -15,6 +15,10 @@
             <label>Search Settings</label>
             <tab>bradsearch</tab>
             <resource>Magento_Config::config</resource>
+            <group id="connection" type="text" sortOrder="5"
+                   showInDefault="1" showInWebsite="1" showInStore="1">
+                <frontend_model>BradSearch\SearchGraphQl\Block\Adminhtml\ConnectionStatus</frontend_model>
+            </group>
             <group id="general" translate="label" type="text" sortOrder="10"
                    showInDefault="1" showInWebsite="1" showInStore="1">
                 <label>General Configuration</label>
@@ -87,7 +91,7 @@
                        showInDefault="1" showInWebsite="1" showInStore="1">
                     <label>API Key</label>
                     <backend_model>Magento\Config\Model\Config\Backend\Encrypted</backend_model>
-                    <comment><![CDATA[Send as <code>X-BradSearch-Api-Key</code> header. Generate with: <code>openssl rand -base64 32</code>]]></comment>
+                    <comment><![CDATA[Paste the Private API Key from the BradSearch dashboard. BradSearch sends it as the <code>X-BradSearch-Api-Key</code> header.]]></comment>
                 </field>
             </group>
         </section>
